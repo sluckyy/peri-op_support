@@ -17,6 +17,9 @@ COPY pyproject.toml ./
 COPY src/ ./src/
 COPY docs/exports/clinical_dataset_v1.0.csv docs/exports/clinical_dataset_v1.0.csv
 COPY docs/exports/source_authority_matrix.csv docs/exports/source_authority_matrix.csv
+# Clinician-approved skip map and escalation map, read on every state
+# rebuild -- missing these makes every answer fail (tests/test_dockerfile.py).
+COPY docs/clinical/ docs/clinical/
 # Editable install: periop_core.dataset/.source_authority resolve their
 # CSV paths relative to the package source tree (REPO_ROOT = three parents
 # up from src/periop_core/*.py) -- a non-editable install would copy the
