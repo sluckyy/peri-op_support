@@ -596,11 +596,44 @@ def asked_targets(conn: psycopg.Connection, session_id: uuid.UUID) -> set[str]:
     rows = conn.execute(
         """
         SELECT DISTINCT jsonb_array_elements_text(contract_json -> 'targets')
-        FROM interview_action WHERE session_id = %s
+        FROM interview_action WHERE session_id = %s AND status = 'DELIVERED'
         """,
         (session_id,),
     ).fetchall()
     return {r[0] for r in rows}
+
+
+def list_selected_actions(conn: psycopg.Connection, session_id: uuid.UUID) -> list[InterviewAction]:
+    """Actions chosen ahead of time and not yet delivered or cancelled."""
+    rows = conn.execute(
+        """
+        SELECT action_id, session_id, action_type, contract_json, status
+        FROM interview_action WHERE session_id = %s AND status = 'SELECTED'
+        """,
+        (session_id,),
+    ).fetchall()
+    return [InterviewAction(action_id=r[0], session_id=r[1], action_type=r[2], status=r[4], **r[3]) for r in rows]
+
+
+def get_prepared_utterance(conn: psycopg.Connection, action_id: uuid.UUID) -> str | None:
+    row = conn.execute(
+        "SELECT contract_json ->> 'prepared_utterance' FROM interview_action WHERE action_id = %s", (action_id,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def set_prepared_utterance(conn: psycopg.Connection, action_id: uuid.UUID, text: str) -> bool:
+    """Store wording written in the background. No-op (False) once the
+    action has been delivered or cancelled."""
+    cur = conn.execute(
+        """
+        UPDATE interview_action
+        SET contract_json = contract_json || jsonb_build_object('prepared_utterance', %s::text)
+        WHERE action_id = %s AND status = 'SELECTED'
+        """,
+        (text, action_id),
+    )
+    return cur.rowcount == 1
 
 
 def insert_turn(conn: psycopg.Connection, turn: Turn) -> None:

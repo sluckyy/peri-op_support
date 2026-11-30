@@ -1,15 +1,28 @@
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from periop_core import audit_db, auth_db, conflict_review_db, db, escalation, model_layer_db, skip_map
+from periop_core import (
+    audit_db,
+    auth_db,
+    conflict_review_db,
+    db,
+    equivalence,
+    escalation,
+    interview_plan,
+    model_layer_db,
+    skip_map,
+)
 from periop_core.attention import AttentionCandidate, AttentionFactors, select_working_set
 from periop_core.auth import User, hash_password, new_session, verify_password
 from periop_core.causal_reasoning import entropy, expected_clinical_discrimination
@@ -19,7 +32,9 @@ from periop_core.dataset import default_concept_labels, default_requirements
 from periop_core.eligibility import EligibilityContext, evaluate_eligibility
 from periop_core.enums import (
     ActionType,
+    AssertionState,
     AuditEventType,
+    Certainty,
     ContradictionStatus,
     EligibilityResult,
     GapType,
@@ -73,7 +88,7 @@ from periop_core.psychological_safety import update as update_ps_state
 from periop_core.reconciliation import reconcile
 from periop_core.safety import evaluate_closure
 
-from periop_api.deps import get_conn, get_demo_manifest, get_llm_client
+from periop_api.deps import database_url, get_conn, get_demo_manifest, get_llm_client
 from periop_api.schemas import (
     AddAssertionRequest,
     AssertionRecordedResponse,
@@ -112,6 +127,8 @@ from periop_api.schemas import (
     UpdateCausalHypothesisStatusRequest,
     UserPublic,
 )
+
+log = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Perioperative Conversational AI -- demo API",
@@ -253,6 +270,21 @@ def create_session_endpoint(
             payload={"subject_ref": session.subject_ref, "eligibility_result": decision.result.value},
         ),
     )
+    if body.age_years is not None:
+        # OSA-009 (age): the dataset says derive it and "do not ask again if
+        # known" -- the eligibility check already has it, with its source.
+        self_declared = body.age_source == "self_declared"
+        _record_assertion(conn, Assertion(
+            session_id=session.session_id,
+            subject_ref=session.subject_ref,
+            concept=ConceptReference(original_text=f"Age {body.age_years} ({body.age_source})", code="OSA-009"),
+            value=body.age_years,
+            assertion_state=AssertionState.AFFIRMED,
+            source=SourceReference(source_type="PATIENT" if self_declared else "EMR",
+                                   speaker=Speaker.PATIENT if self_declared else Speaker.SYSTEM),
+            certainty=Certainty.EXPLICIT,
+            provenance={"entered_via": "session intake (eligibility check)", "age_source": body.age_source},
+        ))
     return session
 
 
@@ -347,9 +379,21 @@ def _record_assertion(
     conn: psycopg.Connection, assertion: Assertion
 ) -> tuple[SessionSummary, list[tuple[str, str]]]:
     """The single write path for assertions, shared by the manual form and
-    the interviewer: insert, audit, raise any red-flag escalations, then
-    recompute derived state. Also returns (concept_id, approved patient
-    message) for every URGENT escalation this assertion newly raised."""
+    the interviewer: insert, audit, fill in any approved "same question"
+    duplicates, raise any red-flag escalations, then recompute derived
+    state. Also returns (concept_id, approved patient message) for every
+    URGENT escalation this assertion newly raised."""
+    answered = {a.concept.code for a in db.list_assertions(conn, assertion.session_id)}
+    _insert_and_audit(conn, assertion)
+    for d in equivalence.derivations(equivalence.approved_equivalence_rules(), assertion):
+        if d.target not in answered:
+            _insert_and_audit(conn, equivalence.derived_assertion(assertion, d))
+            answered.add(d.target)
+    urgent = _raise_escalations(conn, assertion.session_id)
+    return _recompute_and_summarise(conn, assertion.session_id), urgent
+
+
+def _insert_and_audit(conn: psycopg.Connection, assertion: Assertion) -> None:
     db.insert_assertion(conn, assertion)
     audit_db.append_event(
         conn,
@@ -367,8 +411,6 @@ def _record_assertion(
             },
         ),
     )
-    urgent = _raise_escalations(conn, assertion.session_id)
-    return _recompute_and_summarise(conn, assertion.session_id), urgent
 
 
 def _raise_escalations(conn: psycopg.Connection, session_id: uuid.UUID) -> list[tuple[str, str]]:
@@ -440,26 +482,65 @@ def _deliver_safety_interrupts(
     return " ".join(msg for _, msg in urgent) or None
 
 
+def _realise_kwargs(action: InterviewAction, previous_action: InterviewAction | None,
+                    previous_text: str | None, recent: list[str]) -> dict:
+    """Everything LLM-003 needs to word `action`, given what was asked
+    before it -- computable before the patient answers, so it can be done
+    in the background."""
+    labels = default_concept_labels()
+    label = labels.get(action.targets[0], {})
+    domain = label.get("domain", "")
+    previous_domain = labels.get(previous_action.targets[0], {}).get("domain") if previous_action else None
+    return {
+        "patient_question": action.fallback or label.get("patient_question", ""),
+        "concept_label": label.get("concept", action.targets[0]),
+        "domain": domain,
+        "new_topic": interview_plan.topic_name(domain) if domain and domain != previous_domain else None,
+        "previous_question": previous_text,
+        "recent_utterances": recent,
+    }
+
+
+def _recent_agent_utterances(conn: psycopg.Connection, session_id: uuid.UUID) -> list[str]:
+    return [t.content for t in db.list_turns(conn, session_id) if t.speaker is Speaker.AGENT][-3:]
+
+
+_PREPARED_WAIT_SECONDS = 12.0
+
+
+def _await_prepared(conn: psycopg.Connection, action_id: uuid.UUID) -> str | None:
+    """The background wording for this action is still being written
+    (the patient answered quickly): wait for it rather than start a
+    second, slower call. None if it doesn't arrive in time."""
+    deadline = time.monotonic() + _PREPARED_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        text = db.get_prepared_utterance(conn, action_id)
+        if text:
+            return text
+        time.sleep(0.1)
+    return None
+
+
 def _ask(
     conn: psycopg.Connection,
     action: InterviewAction,
     client,
     modality: Modality,
     *,
+    previous_action: InterviewAction | None,
     previous_recorded: bool | None,
     reask: bool = False,
 ) -> InterviewQuestion:
-    """Realise the action's question (LLM-003, template fallback) and record
-    the delivered agent Turn against it (INV-008)."""
-    label = default_concept_labels().get(action.targets[0], {})
-    text, _ = realise_question(
-        client,
-        patient_question=action.fallback or label.get("patient_question", ""),
-        concept_label=label.get("concept", action.targets[0]),
-        domain=label.get("domain", ""),
-        previous_recorded=previous_recorded,
-        reask=reask,
-    )
+    """Word the action's question -- wording prepared in the background if
+    there is some, else LLM-003 now (template fallback) -- and record the
+    delivered agent Turn against it (INV-008)."""
+    text = None
+    if previous_recorded and not reask and action.prepared_for is not None:
+        text = action.prepared_utterance or _await_prepared(conn, action.action_id)
+    if text is None:
+        recent = _recent_agent_utterances(conn, action.session_id)
+        kwargs = _realise_kwargs(action, previous_action, recent[-1] if recent else None, recent)
+        text, _ = realise_question(client, previous_recorded=previous_recorded, reask=reask, **kwargs)
     db.insert_turn(conn, Turn(session_id=action.session_id, action_id=action.action_id,
                               speaker=Speaker.AGENT, modality=modality, content=text))
     db.set_interview_action_status(conn, action.action_id, InterviewActionStatus.DELIVERED)
@@ -467,30 +548,9 @@ def _ask(
                              question=text, reask=reask)
 
 
-def _next_question(
-    conn: psycopg.Connection,
-    session_id: uuid.UUID,
-    gaps: list[GapWithLabel],
-    client,
-    modality: Modality,
-    *,
-    previous_recorded: bool | None,
-) -> InterviewQuestion | None:
-    """Highest-priority open gap not yet asked this session. The
-    InterviewAction is persisted before any LLM generation (INV-007)."""
-    labels = default_concept_labels()
-    asked = db.asked_targets(conn, session_id)
-    candidates = [
-        g.requirement_id for g in gaps
-        if g.requirement_id not in asked and labels.get(g.requirement_id, {}).get("patient_question")
-    ]
-    not_yet_answered = {g.requirement_id for g in gaps if g.gap.gap_type is GapType.MISSING} - asked
-    answered = set(default_requirements()) - not_yet_answered
-    target = skip_map.choose_next_target(candidates, answered, skip_map.approved_skip_rules())
-    if target is None:
-        return None
-    label = labels[target]
-    action = InterviewAction(
+def _new_action(session_id: uuid.UUID, target: str, prepared_for: uuid.UUID | None = None) -> InterviewAction:
+    label = default_concept_labels()[target]
+    return InterviewAction(
         session_id=session_id,
         action_type=ActionType.CLOSED_SCREEN if label.get("response_type") == "boolean"
         else ActionType.FOCUSED_PROBE,
@@ -500,14 +560,86 @@ def _next_question(
         prohibited_content=["diagnosis", "medical advice", "reassurance about fitness for surgery",
                             "facts about the patient not in the question"],
         fallback=label["patient_question"],
+        prepared_for=prepared_for,
     )
-    db.insert_interview_action(conn, action)
-    return _ask(conn, action, client, modality, previous_recorded=previous_recorded)
+
+
+def _prepare_wording(client, jobs: list[tuple[uuid.UUID, dict]]) -> None:
+    """Background task: write the wording of the likely next question(s)
+    while the patient is still answering. Best effort -- a miss just means
+    the wording is written when the answer arrives, as before."""
+    def one(job: tuple[uuid.UUID, dict]) -> None:
+        action_id, kwargs = job
+        # Stored even when it fell back to the template, so a waiting
+        # request isn't left waiting for wording that will never come.
+        text, _ = realise_question(client, previous_recorded=True, **kwargs)
+        try:
+            with psycopg.connect(database_url()) as c:
+                db.set_prepared_utterance(c, action_id, text)
+        except psycopg.Error as exc:
+            log.info("could not store prepared wording: %s", exc)
+
+    with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
+        list(pool.map(one, jobs))
+
+
+def _next_question(
+    conn: psycopg.Connection,
+    session_id: uuid.UUID,
+    gaps: list[GapWithLabel],
+    client,
+    modality: Modality,
+    *,
+    previous_action: InterviewAction | None,
+    previous_recorded: bool | None,
+    background: BackgroundTasks | None = None,
+) -> InterviewQuestion | None:
+    """Next open question in interview order (interview_plan: topic by
+    topic, follow-ups after their parent, never anything already answered
+    or asked). Uses the action selected ahead of time for this target if
+    there is one, and selects the likely next ones for background wording.
+    Every InterviewAction is persisted before any LLM generation (INV-007)."""
+    asked = db.asked_targets(conn, session_id)
+    assertions = db.list_assertions(conn, session_id)
+    has_answer = {a.concept.code for a in assertions if a.concept.code}
+    candidates = interview_plan.ordered_candidates([g.requirement_id for g in gaps], exclude=asked | has_answer)
+    not_yet_answered = {g.requirement_id for g in gaps if g.gap.gap_type is GapType.MISSING} - asked - has_answer
+    answered = set(default_requirements()) - not_yet_answered
+    target = interview_plan.next_target(candidates, answered)
+
+    action = None
+    for selected in db.list_selected_actions(conn, session_id):
+        if (action is None and target is not None and selected.targets == [target]
+                and previous_action is not None and selected.prepared_for == previous_action.action_id):
+            action = selected
+        else:
+            db.set_interview_action_status(conn, selected.action_id, InterviewActionStatus.CANCELLED)
+    if target is None:
+        return None
+    if action is None:
+        action = _new_action(session_id, target)
+        db.insert_interview_action(conn, action)
+    question = _ask(conn, action, client, modality,
+                    previous_action=previous_action, previous_recorded=previous_recorded)
+
+    if background is not None and client is not None:
+        negated = {a.concept.code for a in assertions if a.assertion_state is AssertionState.NEGATED}
+        remaining = [c for c in candidates if c != target]
+        recent = _recent_agent_utterances(conn, session_id)
+        jobs = []
+        for upcoming in interview_plan.predicted_next(remaining, answered, negated, target):
+            prepared = _new_action(session_id, upcoming, prepared_for=action.action_id)
+            db.insert_interview_action(conn, prepared)
+            jobs.append((prepared.action_id, _realise_kwargs(prepared, action, question.question, recent)))
+        if jobs:
+            background.add_task(_prepare_wording, client, jobs)
+    return question
 
 
 @app.post("/api/sessions/{session_id}/interview/next", response_model=InterviewNextResponse)
 def interview_next_endpoint(
     session_id: uuid.UUID,
+    background: BackgroundTasks,
     modality: Modality = Modality.TEXT,
     conn: psycopg.Connection = Depends(get_conn),
     client=Depends(get_llm_client),
@@ -517,7 +649,9 @@ def interview_next_endpoint(
     if client is None:
         raise HTTPException(status_code=503, detail=_INTERVIEW_UNAVAILABLE)
     summary = _recompute_and_summarise(conn, session_id)
-    question = _next_question(conn, session_id, summary.gaps, client, modality, previous_recorded=None)
+    question = _next_question(conn, session_id, summary.gaps, client, modality,
+                              previous_action=None, previous_recorded=None, background=background)
+    conn.commit()  # the background wording task writes to rows created here
     return InterviewNextResponse(done=question is None, next=question)
 
 
@@ -525,6 +659,7 @@ def interview_next_endpoint(
 def interview_answer_endpoint(
     session_id: uuid.UUID,
     body: InterviewAnswerRequest,
+    background: BackgroundTasks,
     conn: psycopg.Connection = Depends(get_conn),
     client=Depends(get_llm_client),
 ):
@@ -584,20 +719,23 @@ def interview_answer_endpoint(
         summary, urgent = _record_assertion(conn, assertion)
         safety_message = _deliver_safety_interrupts(conn, session_id, urgent, body.modality)
         question = _next_question(conn, session_id, summary.gaps, client, body.modality,
-                                  previous_recorded=True)
+                                  previous_action=action, previous_recorded=True, background=background)
+        conn.commit()
         return InterviewAnswerResponse(recorded=True, done=question is None, next=question,
                                        safety_message=safety_message)
 
     patient_attempts = sum(1 for t in action_turns if t.speaker is Speaker.PATIENT) + 1
     if patient_attempts < _MAX_PATIENT_ATTEMPTS_PER_QUESTION:
-        question = _ask(conn, action, client, body.modality, previous_recorded=False, reask=True)
+        question = _ask(conn, action, client, body.modality, previous_action=action,
+                        previous_recorded=False, reask=True)
         return InterviewAnswerResponse(recorded=False, done=False, next=question)
 
     # Still unclear after a re-ask: move on and leave the gap open --
     # never fabricate an answer.
     summary = _recompute_and_summarise(conn, session_id)
     question = _next_question(conn, session_id, summary.gaps, client, body.modality,
-                              previous_recorded=False)
+                              previous_action=action, previous_recorded=False, background=background)
+    conn.commit()
     return InterviewAnswerResponse(recorded=False, done=question is None, next=question)
 
 

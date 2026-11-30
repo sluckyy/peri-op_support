@@ -38,14 +38,50 @@ function addMessage(from, text) {
   nextTick(() => { if (log.value) log.value.scrollTop = log.value.scrollHeight })
 }
 
+// The most natural-sounding English voice the browser has: neural/online
+// voices (Edge "… Online (Natural)", Chrome "Google UK English …", Safari
+// "Premium"/"Enhanced") beat the robotic local ones; Australian, then
+// British, accents preferred among equals.
+let chosenVoice = null
+function voiceScore(v) {
+  if (!v.lang?.toLowerCase().startsWith('en')) return -1
+  let quality = 0
+  if (/natural|neural|premium|enhanced/i.test(v.name)) quality += 3
+  if (/online/i.test(v.name)) quality += 2
+  if (/google/i.test(v.name)) quality += 2
+  const lang = v.lang.replace('_', '-').toLowerCase()
+  const accent = lang === 'en-au' ? 3 : lang === 'en-gb' ? 2 : 1
+  return quality * 10 + accent
+}
 function pickVoice() {
-  const voices = window.speechSynthesis.getVoices()
-  return (
-    voices.find((v) => v.lang === 'en-AU') ||
-    voices.find((v) => v.lang === 'en-GB') ||
-    voices.find((v) => v.lang?.startsWith('en')) ||
-    null
-  )
+  if (chosenVoice) return chosenVoice
+  const best = window.speechSynthesis.getVoices()
+    .map((v) => [voiceScore(v), v])
+    .filter(([score]) => score >= 0)
+    .sort((a, b) => b[0] - a[0])[0]
+  chosenVoice = best ? best[1] : null
+  return chosenVoice
+}
+if (canSpeak) {
+  // Voices load asynchronously in Chrome; re-pick once they arrive.
+  window.speechSynthesis.addEventListener?.('voiceschanged', () => { chosenVoice = null })
+}
+
+// Said the moment an answer is sent, so there's no dead air while the
+// answer is recorded. Deliberately neutral: the answer may still turn out
+// to need repeating.
+const ACKS = ['Okay.', 'Right.', 'Mm-hm.', 'Okay, thank you.', 'Right, thanks.']
+let lastAck = -1
+function acknowledge() {
+  if (!voiceOn.value || !canSpeak) return
+  let i = Math.floor(Math.random() * ACKS.length)
+  if (i === lastAck) i = (i + 1) % ACKS.length
+  lastAck = i
+  window.speechSynthesis.cancel()
+  const utterance = new SpeechSynthesisUtterance(ACKS[i])
+  const voice = pickVoice()
+  if (voice) utterance.voice = voice
+  window.speechSynthesis.speak(utterance)
 }
 
 function speak(text) {
@@ -163,6 +199,7 @@ async function submit(text, modality, confidence = null) {
   stopListening()
   addMessage('patient', text)
   status.value = 'thinking'
+  acknowledge()
   try {
     const resp = await api.interviewAnswer(props.sessionId, {
       action_id: current.value.action_id,

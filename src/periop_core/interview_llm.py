@@ -30,7 +30,7 @@ from periop_core.enums import AssertionState, Certainty
 log = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "claude-opus-5-5"
-PROMPT_VERSION = "interview-0.1.0"
+PROMPT_VERSION = "interview-0.2.0"
 MAX_QUESTION_CHARS = 300
 
 # Models that accept server-side refusal fallback in its "default" form.
@@ -242,19 +242,30 @@ _REALISATION_SCHEMA: dict[str, object] = {
 }
 
 _REALISATION_SYSTEM = """\
-You are the voice of a friendly pre-operative health questionnaire, \
-speaking to a patient. Rephrase the given question so it sounds natural \
-when read aloud. Keep its exact meaning and ask exactly one question, \
-ending with a question mark. Keep it under 40 words. You may open with a \
-very short, neutral link from the previous answer (e.g. "Thanks." or \
-"Okay, now about your heart."). Never give medical advice, reassurance, \
-opinions about fitness for surgery, or diagnoses, and never mention \
-anything about the patient that is not in the question itself."""
+You are the voice of a warm, unhurried pre-operative nurse running a \
+health questionnaire with a patient, out loud. Rephrase the given question \
+so it sounds like natural speech. Keep its exact meaning and ask exactly \
+one question, ending with a question mark. Keep it under 40 words.
+
+The app has already said a short acknowledgement ("Okay.") after the \
+patient's last answer, so do NOT start with "Thanks", "Thank you", "Great", \
+"Okay" or any other acknowledgement, and never comment on what the patient \
+said. If you are told the topic is changing, open with one short signpost \
+for the new topic (e.g. "Now a few questions about your sleep."). \
+Otherwise flow straight on from the previous question, as a person would \
+("And do you...", "What about...", "Have you ever..."), and don't open the \
+same way as the recent questions you are shown.
+
+Never give medical advice, reassurance, opinions about fitness for \
+surgery, or diagnoses, and never mention anything about the patient that \
+is not in the question itself."""
 
 
-def template_question(patient_question: str, *, reask: bool = False) -> str:
+def template_question(patient_question: str, *, reask: bool = False, new_topic: str | None = None) -> str:
     if reask:
         return f"Sorry, I didn't quite catch that. {patient_question}"
+    if new_topic:
+        return f"Now some questions about {new_topic}. {patient_question}"
     return patient_question
 
 
@@ -276,27 +287,37 @@ def realise_question(
     domain: str,
     previous_recorded: bool | None,
     reask: bool = False,
+    new_topic: str | None = None,
+    previous_question: str | None = None,
+    recent_utterances: list[str] | None = None,
 ) -> tuple[str, bool]:
     """LLM-003. Returns (utterance, realised_by_llm). Falls back to the
-    dataset question on any error or validator rejection."""
-    fallback = template_question(patient_question, reask=reask)
+    dataset question (with a topic signpost when the topic changes) on any
+    error or validator rejection. `previous_recorded` None means this is
+    the opening question; False that the patient couldn't answer the last
+    one and the interview is moving on."""
+    fallback = template_question(patient_question, reask=reask, new_topic=new_topic)
     # A re-ask must unmistakably say the answer wasn't understood, so it
     # is always the fixed template rather than model phrasing.
     if client is None or reask:
         return fallback, False
+    lines = []
     if previous_recorded is None:
-        situation = "This is the first question of the interview; open with a brief greeting."
+        lines.append("This is the first question of the interview; open with a brief, friendly greeting.")
+    elif previous_recorded is False:
+        lines.append("The patient couldn't answer the previous question; move on gently without dwelling on it.")
+    if previous_question:
+        lines.append(f"Previous question: {previous_question}")
+    if recent_utterances:
+        lines.append("Recent questions (vary from these): " + " | ".join(recent_utterances[-3:]))
+    if new_topic:
+        lines.append(f"The topic is changing to: {new_topic}")
     else:
-        situation = "The patient has just answered the previous question."
-    user = (
-        f"{situation}\n"
-        f"Topic area: {domain}\n"
-        f"Concept: {concept_label}\n"
-        f"Question to ask: {patient_question}"
-    )
+        lines.append(f"Same topic as before: {domain}")
+    lines += [f"Concept: {concept_label}", f"Question to ask: {patient_question}"]
     try:
-        raw = structured_call(client, system=_REALISATION_SYSTEM, user=user,
-                    schema=_REALISATION_SCHEMA, max_tokens=2048)
+        raw = structured_call(client, system=_REALISATION_SYSTEM, user="\n".join(lines),
+                              schema=_REALISATION_SCHEMA, max_tokens=2048)
         utterance = str(raw.get("utterance", "")).strip() if isinstance(raw, dict) else ""
     except (InterviewerUnavailable, ValueError) as exc:
         log.info("LLM-003 fell back to template: %s", exc)

@@ -100,8 +100,9 @@ def test_clinical_summary_puts_critical_issues_first_and_keeps_sources(client):
     assert "CTX-001" in unanswered
     assert "ALL-001" not in unanswered
     c = s["counts"]
-    assert (c["positives"], c["negatives"], c["unsure"], c["conflicting"]) == (1, 1, 1, 1)
-    assert c["answered"] == 4
+    # Positives include the booking-feed age recorded at session creation.
+    assert (c["positives"], c["negatives"], c["unsure"], c["conflicting"]) == (2, 1, 1, 1)
+    assert c["answered"] == 5
     assert c["unanswered_mandatory"] == len(s["unanswered_mandatory"])
 
 

@@ -53,6 +53,12 @@ def client(db_conninfo, monkeypatch, fake_llm):
         app.dependency_overrides.pop(get_llm_client, None)
 
 
+def _patient_answers(conn, session_id):
+    """Assertions from the interview -- not the age recorded at intake."""
+    return [a for a in db.list_assertions(conn, uuid.UUID(session_id))
+            if a.provenance.get("entered_via") != "session intake (eligibility check)"]
+
+
 def _staff_headers(client):
     username = f"staff-{uuid.uuid4().hex[:12]}"
     client.post("/api/auth/register", json={"username": username, "password": "a-fine-password"})
@@ -96,7 +102,7 @@ def test_interview_asks_top_gap_and_records_patient_words(client, db_conninfo):
     assert facts[0]["concept"]["original_text"] == "Jane Citizen, first of Feb 1970"
 
     with psycopg.connect(db_conninfo) as conn:
-        assertion = db.list_assertions(conn, uuid.UUID(session_id))[0]
+        assertion = _patient_answers(conn, session_id)[0]
         assert assertion.provenance["entered_via"] == "LLM-001 turn extraction"
         assert assertion.source.turn_id is not None
         turns = db.list_turns(conn, uuid.UUID(session_id))
@@ -128,8 +134,8 @@ def test_unclear_answer_is_reasked_once_then_left_open_and_never_reasked(client,
     assert resp["next"]["concept_id"] not in (first["concept_id"], second["concept_id"])
 
     with psycopg.connect(db_conninfo) as conn:
-        assert db.list_assertions(conn, uuid.UUID(session_id))[0].concept.code == second["concept_id"]
-        assert len(db.list_assertions(conn, uuid.UUID(session_id))) == 1
+        answers = _patient_answers(conn, session_id)
+        assert [a.concept.code for a in answers] == [second["concept_id"]]
 
 
 def test_answering_a_stale_question_is_rejected(client):
@@ -166,7 +172,7 @@ def test_extraction_failure_fails_closed_without_recording(client, db_conninfo):
                        json={"action_id": first["action_id"], "transcript": GARBAGE})
     assert resp.status_code == 503
     with psycopg.connect(db_conninfo) as conn:
-        assert db.list_assertions(conn, uuid.UUID(session_id)) == []
+        assert _patient_answers(conn, session_id) == []
 
 
 def test_no_api_key_fails_closed_at_start(client):
@@ -187,3 +193,99 @@ def test_new_sessions_pin_a_manifest_naming_the_interview_models(client, db_conn
         manifest = db.get_release_manifest(conn, session.manifest_id)
     assert "LLM-001" in manifest.extractor_model_id
     assert "LLM-003" in manifest.language_model_id
+
+
+def _realisation_calls(llm):
+    return [c for c in llm.calls if not is_extraction_call(c)]
+
+
+def test_next_question_is_written_while_the_patient_answers(client, db_conninfo, fake_llm):
+    session_id = _active_session(client)
+    first = client.post(f"/api/sessions/{session_id}/interview/next").json()["next"]
+
+    # The likely next question was selected and worded in the background
+    # (TestClient runs background tasks before returning).
+    with psycopg.connect(db_conninfo) as conn:
+        [prepared] = db.list_selected_actions(conn, uuid.UUID(session_id))
+    assert prepared.prepared_for == uuid.UUID(first["action_id"])
+    assert prepared.prepared_utterance
+
+    before = len(_realisation_calls(fake_llm))
+    resp = client.post(f"/api/sessions/{session_id}/interview/answer",
+                       json={"action_id": first["action_id"], "transcript": "Jane Citizen"}).json()
+    # Delivered straight from the prepared wording: no new LLM-003 call on
+    # the answer path (only the one for the question after it, in the
+    # background).
+    assert resp["next"]["action_id"] == str(prepared.action_id)
+    assert resp["next"]["question"] == prepared.prepared_utterance
+    assert len(_realisation_calls(fake_llm)) == before + 1
+
+    with psycopg.connect(db_conninfo) as conn:
+        assert db.get_interview_action(conn, prepared.action_id).status.value == "DELIVERED"
+        [upcoming] = db.list_selected_actions(conn, uuid.UUID(session_id))
+        assert upcoming.prepared_for == prepared.action_id
+
+
+def test_after_an_unclear_answer_the_next_question_is_worded_afresh(client, db_conninfo, fake_llm):
+    session_id = _active_session(client)
+    first = client.post(f"/api/sessions/{session_id}/interview/next").json()["next"]
+    with psycopg.connect(db_conninfo) as conn:
+        [prepared] = db.list_selected_actions(conn, uuid.UUID(session_id))
+    # Unclear twice: the interview moves on, but the prepared wording
+    # assumed an answer was given, so it's written again for this case.
+    for _ in range(2):
+        resp = client.post(f"/api/sessions/{session_id}/interview/answer",
+                           json={"action_id": first["action_id"], "transcript": UNCLEAR}).json()
+    assert resp["next"]["concept_id"] == prepared.targets[0]
+    worded_for = [c["messages"][0]["content"] for c in _realisation_calls(fake_llm)
+                  if c["messages"][0]["content"].endswith(f"Question to ask: {prepared.fallback}")]
+    assert len(worded_for) == 2 and "couldn't answer the previous question" in worded_for[-1]
+
+
+def test_the_prepared_question_for_the_other_answer_is_cancelled(client, db_conninfo, monkeypatch):
+    from periop_core import skip_map
+    from periop_core.skip_map import SkipRule
+
+    rule = SkipRule("SK-T", ("CTX-001",), ("CTX-003",), "test", "APPROVED", "tester")
+    monkeypatch.setattr(skip_map, "approved_skip_rules", lambda: (rule,))
+    session_id = _active_session(client)
+    first = client.post(f"/api/sessions/{session_id}/interview/next").json()["next"]
+    with psycopg.connect(db_conninfo) as conn:
+        prepared = {a.targets[0]: a for a in db.list_selected_actions(conn, uuid.UUID(session_id))}
+    assert set(prepared) == {"CTX-003", "CTX-004"}  # after a "yes" / after a "no"
+
+    resp = client.post(f"/api/sessions/{session_id}/interview/answer",
+                       json={"action_id": first["action_id"], "transcript": "yes"}).json()
+    assert resp["next"]["action_id"] == str(prepared["CTX-003"].action_id)
+    with psycopg.connect(db_conninfo) as conn:
+        assert db.get_interview_action(conn, prepared["CTX-004"].action_id).status.value == "CANCELLED"
+        # A cancelled question doesn't count as asked.
+        assert "CTX-004" not in db.asked_targets(conn, uuid.UUID(session_id))
+
+
+def test_interview_goes_in_topic_order_and_never_asks_the_booked_age(client, fake_llm):
+    session_id = _active_session(client)
+    asked = []
+    question = client.post(f"/api/sessions/{session_id}/interview/next").json()["next"]
+    for _ in range(40):
+        asked.append(question["concept_id"])
+        question = client.post(f"/api/sessions/{session_id}/interview/answer",
+                               json={"action_id": question["action_id"], "transcript": "yes"}).json()["next"]
+    assert "OSA-009" not in asked
+    assert asked[:3] == ["CTX-001", "CTX-003", "CTX-004"]
+    assert len(set(asked)) == len(asked)
+
+    # The wording call is told when the topic changes, and never to open
+    # with a thank-you.
+    prompts = [c["messages"][0]["content"] for c in _realisation_calls(fake_llm)]
+    assert sum("The topic is changing to: how you've been lately" in p for p in prompts) == 1
+    assert "Thanks" not in fake_llm.calls[0]["system"].split("do NOT start with")[0]
+
+
+def test_template_wording_signposts_a_new_topic():
+    from periop_core.interview_llm import realise_question
+
+    text, by_llm = realise_question(None, patient_question="Do you snore?", concept_label="Snoring",
+                                    domain="Sleep and obstructive sleep apnoea", previous_recorded=True,
+                                    new_topic="your sleep")
+    assert (text, by_llm) == ("Now some questions about your sleep. Do you snore?", False)
