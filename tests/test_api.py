@@ -87,7 +87,8 @@ def test_full_happy_path_through_conflict_to_closure(client):
     assert resp.status_code == 200, resp.text
     assert resp.json()["recorded"] is True
     summary = client.get(f"/api/sessions/{session_id}/summary").json()
-    assert len(summary["working_facts"]) == 1
+    # The booking-feed age (OSA-009) is recorded at session creation.
+    assert sorted(f["concept"]["code"] for f in summary["working_facts"]) == ["CTX-003", "OSA-009"]
     assert len(summary["conflicts"]) == 0
     # The reconciler never produces a CONFIRMED verification_state on its
     # own (that's the documented, not-yet-implemented "fitness-based
@@ -349,6 +350,7 @@ def test_audit_lineage_reconstructs_session_lifecycle(client):
     events = resp.json()
     assert [e["event_type"] for e in events] == [
         "SESSION_CREATED",
+        "ASSERTION_ADDED",  # age from the booking feed
         "NOTICE_ACKNOWLEDGED",
         "SESSION_ACTIVATED",
         "ASSERTION_ADDED",
@@ -356,9 +358,10 @@ def test_audit_lineage_reconstructs_session_lifecycle(client):
     ]
     # Oldest first, and the record of what was created is enough to
     # reconstruct it without going back to the assertion table.
+    assert events[1]["payload"]["concept_code"] == "OSA-009"
     assert events[0]["payload"]["subject_ref"] == "pt-audit"
-    assert events[3]["payload"]["concept_code"] == "CTX-003"
-    assert events[3]["entity_id"] is not None  # points at the actual Assertion row
+    assert events[4]["payload"]["concept_code"] == "CTX-003"
+    assert events[4]["entity_id"] is not None  # points at the actual Assertion row
 
 
 def test_audit_lineage_includes_model_layer_mutations(client):
@@ -420,6 +423,7 @@ def test_audit_lineage_includes_model_layer_mutations(client):
     event_types = [e["event_type"] for e in resp.json()]
     assert event_types == [
         "SESSION_CREATED",
+        "ASSERTION_ADDED",  # age from the booking feed
         "NOTICE_ACKNOWLEDGED",
         "SESSION_ACTIVATED",
         "HYPOTHESIS_CREATED",

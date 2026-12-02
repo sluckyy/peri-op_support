@@ -1,0 +1,13 @@
+rule_id,concept_a,concept_b,direction,transform,carry_states,rationale,status,approved_by,approved_on
+EQ-01,CARD-001,OSA-007,both,SAME,AFFIRMED NEGATED UNCERTAIN UNKNOWN DECLINED CONDITIONAL,Same question (high blood pressure). Dataset OSA-007 trigger: 'use existing hypertension concept where already resolved; do not re-ask'.,PROPOSED,,
+EQ-02,HAEM-010,MED-014,both,SAME,AFFIRMED NEGATED UNCERTAIN UNKNOWN DECLINED CONDITIONAL,"Same question (blood thinner), asked under haematology and again under medicines.",PROPOSED,,
+EQ-03,HAEM-011,MED-015,both,SAME,AFFIRMED NEGATED UNCERTAIN UNKNOWN DECLINED CONDITIONAL,Same question (aspirin/clopidogrel/ticagrelor antiplatelet).,PROPOSED,,
+EQ-04,PSY-007,MED-017,both,SAME,AFFIRMED NEGATED UNCERTAIN UNKNOWN DECLINED CONDITIONAL,Same question (regular opioid pain medicines: 'every day or most days' vs 'regularly').,PROPOSED,,
+EQ-05,MED-010,ENDO-003,both,SAME,AFFIRMED NEGATED UNCERTAIN UNKNOWN DECLINED CONDITIONAL,Same question (do you use insulin).,PROPOSED,,
+EQ-06,MED-020,RESP-016,both,SAME,AFFIRMED NEGATED UNCERTAIN UNKNOWN DECLINED CONDITIONAL,Same question (inhalers or nebulisers).,PROPOSED,,
+EQ-07,CUR-011,MED-009,both,SAME,AFFIRMED NEGATED UNCERTAIN UNKNOWN DECLINED CONDITIONAL,Same question (recent change to medicines or doses).,PROPOSED,,
+EQ-08,FUNC-001,RES-003,both,INVERT,AFFIRMED NEGATED UNCERTAIN UNKNOWN DECLINED CONDITIONAL,"Same question in opposite wording: 'can you eat, dress, bathe and toilet without help' (yes) = 'do you need help with washing, dressing, toileting or eating' (no). Unsure/declined carry over unchanged.",PROPOSED,,
+EQ-09,ALL-011,ANAES-014,a_to_b,SAME,NEGATED,No allergic reaction during an operation at all implies no severe one. Only 'no' carries over: a reaction may not have been severe.,PROPOSED,,
+EQ-10,ANAES-014,ALL-011,a_to_b,SAME,AFFIRMED,A severe allergic reaction during an operation is an allergic reaction during an operation. Only 'yes' carries over.,PROPOSED,,
+EQ-11,GI-003,NEURO-013,a_to_b,SAME,NEGATED,No difficulty swallowing at all implies none from a neurological cause. Only 'no' carries over.,PROPOSED,,
+EQ-12,OSA-008,RES-019,a_to_b,SAME,AFFIRMED,Height-and-weight answer already contains current weight; copied verbatim (the value may include the height too).,PROPOSED,,

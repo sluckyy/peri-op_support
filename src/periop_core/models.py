@@ -386,6 +386,11 @@ class InterviewAction(BaseModel):
     max_questions: int = 1
     fallback: str | None = None
     status: InterviewActionStatus = InterviewActionStatus.SELECTED
+    # Selected ahead of time, while the patient is still answering the
+    # action named here, so its wording can be written in the background.
+    # Delivered only if the answer leads to this target; else CANCELLED.
+    prepared_for: uuid.UUID | None = None
+    prepared_utterance: str | None = None
 
 
 class Turn(BaseModel):
