@@ -158,3 +158,62 @@ def test_reask_always_uses_the_apology_template_without_calling_the_model():
 
 def test_validate_utterance_accepts_a_plain_question():
     assert validate_utterance("Okay, now about your heart. Do you have high blood pressure?")
+
+
+# ------------------------------------------------------------- checklists
+
+from periop_core.interview_llm import (  # noqa: E402
+    ChecklistItem,
+    extract_checklist,
+    realise_checklist,
+    template_checklist,
+)
+
+ITEMS = [
+    ChecklistItem("RESP-001", "Do you have asthma?", "Asthma"),
+    ChecklistItem("RESP-002", "Have you been diagnosed with COPD or emphysema?", "COPD"),
+    ChecklistItem("RESP-003", "Do you have bronchiectasis?", "Bronchiectasis"),
+]
+
+
+def test_checklist_is_worded_as_one_question_listing_every_item():
+    llm = FakeLLM([{"intro": "Now about your breathing. Do you have any of these",
+                    "items": ["asthma", "COPD or emphysema", "bronchiectasis"]}])
+    text, by_llm = realise_checklist(llm, ITEMS, domain="Respiratory", previous_recorded=True,
+                                     new_topic="your breathing")
+    assert by_llm
+    assert text == "Now about your breathing. Do you have any of these: asthma; COPD or emphysema; or bronchiectasis?"
+
+
+@pytest.mark.parametrize("bad", [
+    {"intro": "Any of these", "items": ["asthma", "COPD or emphysema"]},  # an item dropped
+    {"intro": "Any of these", "items": ["asthma", "heart disease", "bronchiectasis"]},  # swapped meaning
+    {"intro": "Any of these?", "items": ["asthma", "COPD", "bronchiectasis"]},
+    {"intro": "You're fit for surgery, any of these", "items": ["asthma", "COPD", "bronchiectasis"]},
+])
+def test_checklist_wording_that_could_lose_an_item_falls_back_to_the_dataset_questions(bad):
+    text, by_llm = realise_checklist(FakeLLM([bad]), ITEMS, domain="Respiratory", previous_recorded=True)
+    assert not by_llm
+    assert text == template_checklist(ITEMS)
+    for item in ITEMS:
+        assert item.question[1:].rstrip("?") in text
+
+
+def test_checklist_answers_map_to_the_asked_concepts_only():
+    no = _candidate(assertion_state="NEGATED", value="")
+    llm = FakeLLM([{"items": [{"item": 1, **_candidate(value="mild asthma")}, {"item": 2, **no},
+                              {"item": 3, **no}, {"item": 9, **_candidate()}]}])
+    found = extract_checklist(llm, ITEMS, asked="Any of these...?", transcript="just mild asthma")
+    assert {c: f.assertion_state for c, f in found.items()} == {
+        "RESP-001": AssertionState.AFFIRMED, "RESP-002": AssertionState.NEGATED,
+        "RESP-003": AssertionState.NEGATED}
+
+
+def test_checklist_items_missing_or_answered_twice_get_no_answer():
+    llm = FakeLLM([{"items": [{"item": 1, **_candidate()}, {"item": 1, **_candidate(assertion_state="NEGATED")}]}])
+    assert extract_checklist(llm, ITEMS, asked="?", transcript="yes") == {}
+
+
+def test_checklist_extraction_fails_closed_after_two_bad_outputs():
+    with pytest.raises(InterviewerUnavailable):
+        extract_checklist(FakeLLM(["nope", {"wrong": []}]), ITEMS, asked="?", transcript="no")

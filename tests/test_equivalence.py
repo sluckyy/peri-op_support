@@ -31,7 +31,7 @@ def _answer(code, state, value="yes", provenance=None):
 
 def test_shipped_map_loads_and_nothing_is_live_until_signed_off():
     rules = load_equivalence_rules()
-    assert len(rules) == 12
+    assert len(rules) == 17
     # Shipped PROPOSED: no rule changes what the interviewer asks until a
     # clinician approves it.
     assert all(r.status == "PROPOSED" and not r.approved for r in rules)

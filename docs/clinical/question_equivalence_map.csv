@@ -11,3 +11,8 @@ EQ-09,ALL-011,ANAES-014,a_to_b,SAME,NEGATED,No allergic reaction during an opera
 EQ-10,ANAES-014,ALL-011,a_to_b,SAME,AFFIRMED,A severe allergic reaction during an operation is an allergic reaction during an operation. Only 'yes' carries over.,PROPOSED,,
 EQ-11,GI-003,NEURO-013,a_to_b,SAME,NEGATED,No difficulty swallowing at all implies none from a neurological cause. Only 'no' carries over.,PROPOSED,,
 EQ-12,OSA-008,RES-019,a_to_b,SAME,AFFIRMED,Height-and-weight answer already contains current weight; copied verbatim (the value may include the height too).,PROPOSED,,
+EQ-13,CUR-013,ANAES-001,a_to_b,SAME,AFFIRMED,Had another operation or procedure recently implies having had an operation or procedure before. Only 'yes' carries over.,PROPOSED,,
+EQ-14,CUR-007,CUR-008,a_to_b,SAME,NEGATED,"No recent cold, flu, COVID or chest infection implies no recent COVID-19. Only 'no' carries over.",PROPOSED,,
+EQ-15,FUNC-005,FUNC-004,a_to_b,SAME,AFFIRMED,Able to climb two flights of stairs without stopping implies able to climb one. Only 'yes' carries over.,PROPOSED,,
+EQ-16,FUNC-004,FUNC-005,a_to_b,SAME,NEGATED,Unable to climb one flight of stairs without stopping implies unable to climb two. Only 'no' carries over.,PROPOSED,,
+EQ-17,NEURO-004,MED-019,a_to_b,SAME,NEGATED,Never had seizures or epilepsy implies no medicine taken for seizures (an anticonvulsant taken for pain is not 'for seizures'). Only 'no' carries over.,PROPOSED,,
