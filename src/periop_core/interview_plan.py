@@ -9,9 +9,19 @@ end. A follow-up still waits for its parent screening question
 (skip_map.choose_next_target), and a question already answered -- by the
 patient, from the booking, or filled in by the "same question" map -- is
 never asked.
+
+Checklists: yes/no questions in the same topic are asked together, up to
+MAX_GROUP at a time ("Do you have any of these: ..."), which roughly
+halves the interview. Each item is still answered and recorded on its
+own; one the patient doesn't clearly answer is asked again on its own
+later. Only questions that make sense standalone are grouped -- not
+"Were you admitted to hospital because of *the reaction*?" -- and a
+follow-up still waits for its parent's answer, so it never shares a
+checklist with it.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from functools import lru_cache
 
@@ -71,20 +81,70 @@ def next_target(candidates: list[str], answered: set[str]) -> str | None:
     return skip_map.choose_next_target(candidates, answered, skip_map.approved_skip_rules())
 
 
+MAX_GROUP = 4
+# Wording that points back at something said earlier can't stand alone in
+# a list.
+_BACK_REFERENCE = re.compile(r"\b(it|its|the reaction|the dose|the medicine|they|them)\b", re.I)
+
+
+# "Can you climb two flights of stairs?" asks about an ability: in a "do
+# you have any of these" list a plain "no" could mean "no problems" or "I
+# can't", so ability questions are always asked one at a time.
+_ABILITY = re.compile(r"^(can|could|are you able|would you be able)\b", re.I)
+
+
+@lru_cache(maxsize=None)
+def groupable(concept: str) -> bool:
+    label = default_concept_labels().get(concept, {})
+    question = label.get("patient_question", "")
+    return (label.get("response_type") == "boolean" and not _BACK_REFERENCE.search(question)
+            and not _ABILITY.match(question))
+
+
+def _waits_on(concept: str) -> set[str]:
+    return {p for rule in skip_map.approved_skip_rules() if concept in rule.children for p in rule.parents}
+
+
+def next_step(candidates: list[str], answered: set[str], *, no_regroup: set[str] = frozenset()) -> list[str]:
+    """The next thing to ask: one question, or a checklist of up to
+    MAX_GROUP standalone yes/no questions from the same topic, in
+    interview order. `no_regroup`: concepts already offered in a
+    checklist without a clear answer -- they're asked on their own."""
+    first = next_target(candidates, answered)
+    if first is None:
+        return []
+    step = [first]
+    if first in no_regroup or not groupable(first):
+        return step
+    domain = default_concept_labels()[first]["domain"]
+    for concept in candidates:
+        if len(step) == MAX_GROUP:
+            break
+        if (concept not in step and concept not in no_regroup and groupable(concept)
+                and default_concept_labels()[concept]["domain"] == domain
+                and not (_waits_on(concept) - answered)):
+            step.append(concept)
+    return step
+
+
 def predicted_next(
-    remaining: list[str], answered: set[str], negated: set[str], current: str
-) -> list[str]:
-    """What will be asked after `current`, for a "yes"-type and a "no"-type
-    answer (they differ when "no" makes follow-ups not applicable, or the
-    same-question map fills something in). `remaining` excludes `current`."""
-    out: list[str] = []
+    remaining: list[str], answered: set[str], negated: set[str], current: list[str],
+    *, no_regroup: set[str] = frozenset(),
+) -> list[list[str]]:
+    """What will be asked after the `current` step, for an all-"yes" and an
+    all-"no" answer (they differ when "no" makes follow-ups not
+    applicable, or the same-question map fills something in). Mixed
+    answers to a checklist aren't predicted -- that wording is written
+    when the answer arrives. `remaining` excludes `current`."""
+    out: list[list[str]] = []
+    rules = equivalence.approved_equivalence_rules()
     for state in (AssertionState.AFFIRMED, AssertionState.NEGATED):
-        filled = {d.target for d in equivalence.derivations_for(
-            equivalence.approved_equivalence_rules(), current, state)}
-        removed = filled | {current}
+        removed = set(current)
+        for concept in current:
+            removed |= {d.target for d in equivalence.derivations_for(rules, concept, state)}
         if state is AssertionState.NEGATED:
-            removed |= set(skip_map.skipped_children(skip_map.approved_skip_rules(), negated | {current}))
-        target = next_target([c for c in remaining if c not in removed], answered | removed)
-        if target is not None and target not in out:
-            out.append(target)
+            removed |= set(skip_map.skipped_children(skip_map.approved_skip_rules(), negated | set(current)))
+        step = next_step([c for c in remaining if c not in removed], answered | removed, no_regroup=no_regroup)
+        if step and step not in out:
+            out.append(step)
     return out

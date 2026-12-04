@@ -50,9 +50,12 @@ from periop_core.gap_engine import compute_gaps, evaluate_requirements, negated_
 from periop_core.humour_policy import HumourContext, is_humour_permitted
 from periop_core.interview_llm import (
     PROMPT_VERSION,
+    ChecklistItem,
     InterviewerUnavailable,
     extract_answer,
+    extract_checklist,
     llm_model,
+    realise_checklist,
     realise_question,
     validate_candidate,
 )
@@ -383,14 +386,25 @@ def _record_assertion(
     duplicates, raise any red-flag escalations, then recompute derived
     state. Also returns (concept_id, approved patient message) for every
     URGENT escalation this assertion newly raised."""
-    answered = {a.concept.code for a in db.list_assertions(conn, assertion.session_id)}
-    _insert_and_audit(conn, assertion)
-    for d in equivalence.derivations(equivalence.approved_equivalence_rules(), assertion):
-        if d.target not in answered:
-            _insert_and_audit(conn, equivalence.derived_assertion(assertion, d))
-            answered.add(d.target)
-    urgent = _raise_escalations(conn, assertion.session_id)
-    return _recompute_and_summarise(conn, assertion.session_id), urgent
+    return _record_assertions(conn, assertion.session_id, [assertion])
+
+
+def _record_assertions(
+    conn: psycopg.Connection, session_id: uuid.UUID, assertions: list[Assertion]
+) -> tuple[SessionSummary, list[tuple[str, str]]]:
+    """_record_assertion for several answers at once (a checklist): one
+    escalation pass and one recompute for the lot."""
+    answered = {a.concept.code for a in db.list_assertions(conn, session_id)}
+    for assertion in assertions:
+        _insert_and_audit(conn, assertion)
+        answered.add(assertion.concept.code)
+    for assertion in assertions:
+        for d in equivalence.derivations(equivalence.approved_equivalence_rules(), assertion):
+            if d.target not in answered:
+                _insert_and_audit(conn, equivalence.derived_assertion(assertion, d))
+                answered.add(d.target)
+    urgent = _raise_escalations(conn, session_id)
+    return _recompute_and_summarise(conn, session_id), urgent
 
 
 def _insert_and_audit(conn: psycopg.Connection, assertion: Assertion) -> None:
@@ -488,17 +502,39 @@ def _realise_kwargs(action: InterviewAction, previous_action: InterviewAction | 
     before it -- computable before the patient answers, so it can be done
     in the background."""
     labels = default_concept_labels()
-    label = labels.get(action.targets[0], {})
-    domain = label.get("domain", "")
+    domain = labels.get(action.targets[0], {}).get("domain", "")
     previous_domain = labels.get(previous_action.targets[0], {}).get("domain") if previous_action else None
     return {
-        "patient_question": action.fallback or label.get("patient_question", ""),
-        "concept_label": label.get("concept", action.targets[0]),
+        "targets": list(action.targets),
+        "fallback": action.fallback,
         "domain": domain,
         "new_topic": interview_plan.topic_name(domain) if domain and domain != previous_domain else None,
         "previous_question": previous_text,
         "recent_utterances": recent,
     }
+
+
+def _checklist_items(targets: list[str]) -> list[ChecklistItem]:
+    labels = default_concept_labels()
+    return [ChecklistItem(concept_code=t, question=labels[t]["patient_question"],
+                          concept_label=labels[t].get("concept", t),
+                          clinical_definition=labels[t].get("clinical_definition", ""))
+            for t in targets]
+
+
+def _word(client, kwargs: dict, *, previous_recorded: bool | None, reask: bool = False) -> str:
+    """LLM-003 for one question or a checklist (template fallback)."""
+    kwargs = dict(kwargs)
+    targets, fallback = kwargs.pop("targets"), kwargs.pop("fallback")
+    if len(targets) > 1:
+        text, _ = realise_checklist(client, _checklist_items(targets), previous_recorded=previous_recorded,
+                                    reask=reask, **kwargs)
+        return text
+    label = default_concept_labels().get(targets[0], {})
+    text, _ = realise_question(client, patient_question=fallback or label.get("patient_question", ""),
+                               concept_label=label.get("concept", targets[0]),
+                               previous_recorded=previous_recorded, reask=reask, **kwargs)
+    return text
 
 
 def _recent_agent_utterances(conn: psycopg.Connection, session_id: uuid.UUID) -> list[str]:
@@ -540,26 +576,30 @@ def _ask(
     if text is None:
         recent = _recent_agent_utterances(conn, action.session_id)
         kwargs = _realise_kwargs(action, previous_action, recent[-1] if recent else None, recent)
-        text, _ = realise_question(client, previous_recorded=previous_recorded, reask=reask, **kwargs)
+        text = _word(client, kwargs, previous_recorded=previous_recorded, reask=reask)
     db.insert_turn(conn, Turn(session_id=action.session_id, action_id=action.action_id,
                               speaker=Speaker.AGENT, modality=modality, content=text))
     db.set_interview_action_status(conn, action.action_id, InterviewActionStatus.DELIVERED)
     return InterviewQuestion(action_id=action.action_id, concept_id=action.targets[0],
-                             question=text, reask=reask)
+                             concept_ids=list(action.targets), question=text, reask=reask)
 
 
-def _new_action(session_id: uuid.UUID, target: str, prepared_for: uuid.UUID | None = None) -> InterviewAction:
-    label = default_concept_labels()[target]
+def _new_action(session_id: uuid.UUID, targets: list[str], prepared_for: uuid.UUID | None = None) -> InterviewAction:
+    labels = default_concept_labels()
+    questions = [labels[t]["patient_question"] for t in targets]
+    single = len(targets) == 1
     return InterviewAction(
         session_id=session_id,
-        action_type=ActionType.CLOSED_SCREEN if label.get("response_type") == "boolean"
+        action_type=ActionType.CLOSED_SCREEN if not single or labels[targets[0]].get("response_type") == "boolean"
         else ActionType.FOCUSED_PROBE,
-        targets=[target],
-        purpose=f"Ask about: {label.get('concept', target)}",
-        permitted_content=[label["patient_question"]],
+        targets=list(targets),
+        purpose=(f"Ask about: {labels[targets[0]].get('concept', targets[0])}" if single
+                 else "Checklist: " + "; ".join(labels[t].get("concept", t) for t in targets)),
+        permitted_content=questions,
         prohibited_content=["diagnosis", "medical advice", "reassurance about fitness for surgery",
                             "facts about the patient not in the question"],
-        fallback=label["patient_question"],
+        max_questions=len(targets),
+        fallback=questions[0] if single else None,
         prepared_for=prepared_for,
     )
 
@@ -572,7 +612,7 @@ def _prepare_wording(client, jobs: list[tuple[uuid.UUID, dict]]) -> None:
         action_id, kwargs = job
         # Stored even when it fell back to the template, so a waiting
         # request isn't left waiting for wording that will never come.
-        text, _ = realise_question(client, previous_recorded=True, **kwargs)
+        text = _word(client, kwargs, previous_recorded=True)
         try:
             with psycopg.connect(database_url()) as c:
                 db.set_prepared_utterance(c, action_id, text)
@@ -594,40 +634,43 @@ def _next_question(
     previous_recorded: bool | None,
     background: BackgroundTasks | None = None,
 ) -> InterviewQuestion | None:
-    """Next open question in interview order (interview_plan: topic by
-    topic, follow-ups after their parent, never anything already answered
-    or asked). Uses the action selected ahead of time for this target if
-    there is one, and selects the likely next ones for background wording.
-    Every InterviewAction is persisted before any LLM generation (INV-007)."""
+    """Next open question or checklist in interview order (interview_plan:
+    topic by topic, follow-ups after their parent, never anything already
+    answered or asked; a checklist item left unclear is asked on its own).
+    Uses the action selected ahead of time for this step if there is one,
+    and selects the likely next ones for background wording. Every
+    InterviewAction is persisted before any LLM generation (INV-007)."""
     asked = db.asked_targets(conn, session_id)
+    in_checklist = db.checklist_targets(conn, session_id)
     assertions = db.list_assertions(conn, session_id)
     has_answer = {a.concept.code for a in assertions if a.concept.code}
     candidates = interview_plan.ordered_candidates([g.requirement_id for g in gaps], exclude=asked | has_answer)
     not_yet_answered = {g.requirement_id for g in gaps if g.gap.gap_type is GapType.MISSING} - asked - has_answer
     answered = set(default_requirements()) - not_yet_answered
-    target = interview_plan.next_target(candidates, answered)
+    step = interview_plan.next_step(candidates, answered, no_regroup=in_checklist)
 
     action = None
     for selected in db.list_selected_actions(conn, session_id):
-        if (action is None and target is not None and selected.targets == [target]
+        if (action is None and step and selected.targets == step
                 and previous_action is not None and selected.prepared_for == previous_action.action_id):
             action = selected
         else:
             db.set_interview_action_status(conn, selected.action_id, InterviewActionStatus.CANCELLED)
-    if target is None:
+    if not step:
         return None
     if action is None:
-        action = _new_action(session_id, target)
+        action = _new_action(session_id, step)
         db.insert_interview_action(conn, action)
     question = _ask(conn, action, client, modality,
                     previous_action=previous_action, previous_recorded=previous_recorded)
 
     if background is not None and client is not None:
         negated = {a.concept.code for a in assertions if a.assertion_state is AssertionState.NEGATED}
-        remaining = [c for c in candidates if c != target]
+        remaining = [c for c in candidates if c not in step]
         recent = _recent_agent_utterances(conn, session_id)
         jobs = []
-        for upcoming in interview_plan.predicted_next(remaining, answered, negated, target):
+        for upcoming in interview_plan.predicted_next(remaining, answered, negated, step,
+                                                      no_regroup=in_checklist):
             prepared = _new_action(session_id, upcoming, prepared_for=action.action_id)
             db.insert_interview_action(conn, prepared)
             jobs.append((prepared.action_id, _realise_kwargs(prepared, action, question.question, recent)))
@@ -679,44 +722,58 @@ def interview_answer_endpoint(
                         modality=body.modality, content=body.transcript, confidence=body.stt_confidence)
     db.insert_turn(conn, patient_turn)
 
-    concept_id = action.targets[0]
-    label = default_concept_labels().get(concept_id, {})
     action_turns = [t for t in turns if t.action_id == action.action_id]
+    recent = [(t.speaker.value.lower(), t.content) for t in action_turns[:-1]]
+    checklist = len(action.targets) > 1
     try:
-        candidate = extract_answer(
-            client,
-            concept_label=label.get("concept", concept_id),
-            clinical_definition=label.get("clinical_definition", ""),
-            question=action.fallback or label.get("patient_question", ""),
-            response_type=label.get("response_type", ""),
-            transcript=body.transcript,
-            recent_turns=[(t.speaker.value.lower(), t.content) for t in action_turns[:-1]],
-        )
+        if checklist:
+            # One candidate per item; anything the reply doesn't clearly
+            # answer gets none and is asked again on its own later.
+            found = extract_checklist(client, _checklist_items(action.targets), asked=turns[-1].content,
+                                      transcript=body.transcript, recent_turns=recent)
+            answers = [a for c in action.targets
+                       if c in found and (a := validate_candidate(found[c], c)) is not None]
+        else:
+            concept_id = action.targets[0]
+            label = default_concept_labels().get(concept_id, {})
+            candidate = extract_answer(
+                client,
+                concept_label=label.get("concept", concept_id),
+                clinical_definition=label.get("clinical_definition", ""),
+                question=action.fallback or label.get("patient_question", ""),
+                response_type=label.get("response_type", ""),
+                transcript=body.transcript,
+                recent_turns=recent,
+            )
+            answers = [a for a in [validate_candidate(candidate, concept_id)] if a is not None]
     except InterviewerUnavailable:
         raise HTTPException(status_code=503, detail=_INTERVIEW_UNAVAILABLE) from None
 
-    answer = validate_candidate(candidate, concept_id)
-    if answer is not None:
-        assertion = Assertion(
-            session_id=session_id,
-            subject_ref=session.subject_ref,
-            # TERM-001: the patient's own words are the concept's original text.
-            concept=ConceptReference(original_text=body.transcript, code=concept_id),
-            value=answer.value,
-            assertion_state=answer.assertion_state,
-            source=SourceReference(source_type="PATIENT", speaker=Speaker.PATIENT,
-                                   turn_id=patient_turn.turn_id),
-            certainty=answer.certainty,
-            provenance={
-                "entered_via": "LLM-001 turn extraction",
-                "model": llm_model(),
-                "prompt_version": PROMPT_VERSION,
-                "turn_id": str(patient_turn.turn_id),
-                "action_id": str(action.action_id),
-                "modality": body.modality.value,
-            },
-        )
-        summary, urgent = _record_assertion(conn, assertion)
+    if answers:
+        assertions = [
+            Assertion(
+                session_id=session_id,
+                subject_ref=session.subject_ref,
+                # TERM-001: the patient's own words are the concept's original text.
+                concept=ConceptReference(original_text=body.transcript, code=answer.concept_code),
+                value=answer.value,
+                assertion_state=answer.assertion_state,
+                source=SourceReference(source_type="PATIENT", speaker=Speaker.PATIENT,
+                                       turn_id=patient_turn.turn_id),
+                certainty=answer.certainty,
+                provenance={
+                    "entered_via": "LLM-001 turn extraction" + (" (checklist)" if checklist else ""),
+                    "model": llm_model(),
+                    "prompt_version": PROMPT_VERSION,
+                    "turn_id": str(patient_turn.turn_id),
+                    "action_id": str(action.action_id),
+                    "modality": body.modality.value,
+                    **({"asked_as": turns[-1].content} if checklist else {}),
+                },
+            )
+            for answer in answers
+        ]
+        summary, urgent = _record_assertions(conn, session_id, assertions)
         safety_message = _deliver_safety_interrupts(conn, session_id, urgent, body.modality)
         question = _next_question(conn, session_id, summary.gaps, client, body.modality,
                                   previous_action=action, previous_recorded=True, background=background)

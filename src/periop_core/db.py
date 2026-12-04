@@ -590,13 +590,26 @@ def set_interview_action_status(
 
 
 def asked_targets(conn: psycopg.Connection, session_id: uuid.UUID) -> set[str]:
-    """Every requirement_id an InterviewAction has already targeted in
-    this session -- so an answered-but-still-open gap (e.g. patient-only,
-    unverified) is never asked twice."""
+    """Every requirement_id already asked on its own in this session -- so
+    an answered-but-still-open gap (e.g. patient-only, unverified) is never
+    asked twice. Checklist items aren't included: one the patient didn't
+    clearly answer is asked again on its own (see checklist_targets)."""
+    return _delivered_targets(conn, session_id, "= 1")
+
+
+def checklist_targets(conn: psycopg.Connection, session_id: uuid.UUID) -> set[str]:
+    """Every requirement_id already offered as part of a checklist."""
+    return _delivered_targets(conn, session_id, "> 1")
+
+
+def _delivered_targets(conn: psycopg.Connection, session_id: uuid.UUID, size: str) -> set[str]:
+    assert size in ("= 1", "> 1")
     rows = conn.execute(
-        """
+        f"""
         SELECT DISTINCT jsonb_array_elements_text(contract_json -> 'targets')
-        FROM interview_action WHERE session_id = %s AND status = 'DELIVERED'
+        FROM interview_action
+        WHERE session_id = %s AND status = 'DELIVERED'
+          AND jsonb_array_length(contract_json -> 'targets') {size}
         """,
         (session_id,),
     ).fetchall()

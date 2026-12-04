@@ -3,6 +3,7 @@ and .../interview/answer) against a real Postgres, with the Claude client
 replaced by tests/fake_llm.py via FastAPI dependency_overrides -- no
 network. The LLM-side logic itself is unit-tested in test_interview_llm.py.
 """
+import re
 import uuid
 
 import psycopg
@@ -17,18 +18,30 @@ UNCLEAR = "mumble mumble"
 GARBAGE = "garbage-output"
 
 
+def _checklist_questions(content):
+    return re.findall(r"^Question \d+: (.*)$", content, re.M)
+
+
 def _responder(kwargs):
     content = kwargs["messages"][0]["content"]
     if not is_extraction_call(kwargs):
+        if "Question to ask: " not in content:  # a checklist
+            return {"intro": "Do you have any of these",
+                    "items": [q.rstrip("?") for q in _checklist_questions(content)]}
         return {"utterance": "Okay, next one. " + content.rsplit("Question to ask: ", 1)[1]}
     transcript = content.rsplit("Patient's reply (transcript): ", 1)[1]
     if transcript == GARBAGE:
         return "not json"
     if transcript == UNCLEAR:
-        return {"answered": False, "assertion_state": "UNKNOWN", "value": "",
-                "explicit": False, "needs_clarification": True}
-    return {"answered": True, "assertion_state": "AFFIRMED", "value": transcript,
-            "explicit": True, "needs_clarification": False}
+        answer = {"answered": False, "assertion_state": "UNKNOWN", "value": "",
+                  "explicit": False, "needs_clarification": True}
+    else:
+        answer = {"answered": True, "assertion_state": "AFFIRMED", "value": transcript,
+                  "explicit": True, "needs_clarification": False}
+    if "\nQuestions:\n" in content:  # a checklist
+        count = len(re.findall(r"^\d+\. ", content.split("\nQuestions:\n", 1)[1], re.M))
+        return {"items": [{"item": n, **answer} for n in range(1, count + 1)]}
+    return answer
 
 
 @pytest.fixture()
@@ -289,3 +302,53 @@ def test_template_wording_signposts_a_new_topic():
                                     domain="Sleep and obstructive sleep apnoea", previous_recorded=True,
                                     new_topic="your sleep")
     assert (text, by_llm) == ("Now some questions about your sleep. Do you snore?", False)
+
+
+def _answer(client, session_id, question, transcript):
+    return client.post(f"/api/sessions/{session_id}/interview/answer",
+                       json={"action_id": question["action_id"], "transcript": transcript}).json()
+
+
+def _reach_first_checklist(client, session_id):
+    question = client.post(f"/api/sessions/{session_id}/interview/next").json()["next"]
+    while len(question["concept_ids"]) == 1:
+        question = _answer(client, session_id, question, "yes")["next"]
+    return question
+
+
+def test_a_checklist_answer_records_each_item_separately(client, db_conninfo):
+    session_id = _active_session(client)
+    checklist = _reach_first_checklist(client, session_id)
+    assert len(checklist["concept_ids"]) > 1
+    assert checklist["question"].startswith("Do you have any of these: ")
+
+    resp = _answer(client, session_id, checklist, "yes")
+    assert resp["recorded"] is True
+    with psycopg.connect(db_conninfo) as conn:
+        recorded = {a.concept.code: a for a in _patient_answers(conn, session_id)}
+    for concept in checklist["concept_ids"]:
+        assert recorded[concept].provenance["entered_via"] == "LLM-001 turn extraction (checklist)"
+        assert recorded[concept].provenance["asked_as"] == checklist["question"]
+    assert not set(checklist["concept_ids"]) & set(resp["next"]["concept_ids"])
+
+
+def test_a_checklist_item_left_unclear_is_asked_on_its_own_next(client, db_conninfo, fake_llm):
+    session_id = _active_session(client)
+    checklist = _reach_first_checklist(client, session_id)
+    first, *rest = checklist["concept_ids"]
+    original = fake_llm.beta.messages.responder
+
+    def partly_clear(kwargs):
+        out = original(kwargs)
+        if "items" in out and isinstance(out["items"], list) and out["items"] and "item" in out["items"][0]:
+            out["items"] = [i for i in out["items"] if i["item"] != 1]  # item 1 not answered
+        return out
+
+    fake_llm.beta.messages.responder = partly_clear
+    resp = _answer(client, session_id, checklist, "the last ones yes")
+    fake_llm.beta.messages.responder = original
+    assert resp["recorded"] is True
+    assert resp["next"]["concept_ids"] == [first]  # on its own, not in another checklist
+    with psycopg.connect(db_conninfo) as conn:
+        codes = {a.concept.code for a in _patient_answers(conn, session_id)}
+    assert first not in codes and set(rest) <= codes

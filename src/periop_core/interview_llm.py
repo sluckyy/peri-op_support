@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -326,3 +327,217 @@ def realise_question(
         log.info("LLM-003 output rejected by validator: %r", utterance)
         return fallback, False
     return utterance, True
+
+
+# ------------------------------------------------- checklists (grouped yes/no)
+
+@dataclass(frozen=True)
+class ChecklistItem:
+    concept_code: str
+    question: str  # the dataset's patient question
+    concept_label: str
+    clinical_definition: str = ""
+
+
+MAX_CHECKLIST_CHARS = 450
+_STOPWORDS = {
+    "have", "ever", "been", "told", "your", "with", "does", "do", "you", "any", "the", "are", "for",
+    "had", "has", "that", "this", "from", "when", "what", "about", "currently", "anyone", "into",
+}
+
+
+def _content_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z]+", text.lower()) if len(w) > 3 and w not in _STOPWORDS}
+
+
+def checklist_utterance(intro: str, phrases: list[str]) -> str:
+    phrases = [p.strip().rstrip("?.;,").strip() for p in phrases]
+    if len(phrases) == 1:
+        listed = phrases[0]
+    else:
+        listed = "; ".join(phrases[:-1]) + "; or " + phrases[-1]
+    return f"{intro.strip().rstrip(':').strip()}: {listed}?"
+
+
+def template_checklist(items: list[ChecklistItem], *, reask: bool = False, new_topic: str | None = None) -> str:
+    intro = "Please tell me if any of these apply to you"
+    if new_topic:
+        intro = f"Now some questions about {new_topic}. {intro}"
+    if reask:
+        intro = f"Sorry, I didn't quite catch that. {intro}"
+    return checklist_utterance(intro, [i.question[0].lower() + i.question[1:] for i in items])
+
+
+_CHECKLIST_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "intro": {"type": "string"},
+        "items": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["intro", "items"],
+    "additionalProperties": False,
+}
+
+_CHECKLIST_SYSTEM = """\
+You are the voice of a warm, unhurried pre-operative nurse running a \
+health questionnaire out loud. To save the patient time, several yes/no \
+questions are read as one short checklist: an intro, then the items.
+
+Return:
+- intro: one short sentence inviting the patient to say which items apply \
+(e.g. "Do you have, or have you ever had, any of these"). No question \
+mark. If told the topic is changing, start with a short signpost for the \
+new topic (e.g. "Now a few questions about your heart."). Don't start with \
+"Thanks", "Okay" or any acknowledgement; the app has already said one.
+- items: exactly one short spoken phrase per question, in the same order, \
+each keeping that question's exact meaning, including its timeframe \
+("now", "recently", "ever") and anything it gives as an example. Plain \
+words, no question marks, under 15 words each.
+
+Never give medical advice, reassurance or diagnoses, and never add \
+anything about the patient that is not in the questions."""
+
+
+def validate_checklist(intro: str, phrases: list[str], items: list[ChecklistItem]) -> bool:
+    if len(phrases) != len(items) or not intro.strip() or "?" in intro:
+        return False
+    for phrase, item in zip(phrases, items):
+        if not phrase.strip() or "?" in phrase or len(phrase) > 120:
+            return False
+        # Each phrase must visibly be about its own question (guards
+        # against a dropped, merged or reordered item).
+        if not (_content_words(phrase) & (_content_words(item.question) | _content_words(item.concept_label))):
+            return False
+    text = checklist_utterance(intro, phrases)
+    lowered = text.lower()
+    return len(text) <= MAX_CHECKLIST_CHARS and not any(p in lowered for p in PROHIBITED_PHRASES)
+
+
+def realise_checklist(
+    client: LLMClient | None,
+    items: list[ChecklistItem],
+    *,
+    domain: str,
+    previous_recorded: bool | None,
+    reask: bool = False,
+    new_topic: str | None = None,
+    previous_question: str | None = None,
+    recent_utterances: list[str] | None = None,
+) -> tuple[str, bool]:
+    """LLM-003 for a checklist. Returns (utterance, realised_by_llm); falls
+    back to the dataset questions read as a list."""
+    fallback = template_checklist(items, reask=reask, new_topic=new_topic)
+    if client is None or reask:
+        return fallback, False
+    lines = []
+    if previous_recorded is None:
+        lines.append("This is the first question of the interview; open the intro with a brief, friendly greeting.")
+    elif previous_recorded is False:
+        lines.append("The patient couldn't answer the previous question; move on gently without dwelling on it.")
+    if previous_question:
+        lines.append(f"Previous question: {previous_question}")
+    if recent_utterances:
+        lines.append("Recent questions (vary from these): " + " | ".join(recent_utterances[-3:]))
+    lines.append(f"The topic is changing to: {new_topic}" if new_topic else f"Same topic as before: {domain}")
+    lines += [f"Question {n}: {item.question}" for n, item in enumerate(items, 1)]
+    try:
+        raw = structured_call(client, system=_CHECKLIST_SYSTEM, user="\n".join(lines),
+                              schema=_CHECKLIST_SCHEMA, max_tokens=2048)
+        intro = str(raw.get("intro", "")) if isinstance(raw, dict) else ""
+        phrases = [str(p) for p in raw.get("items", [])] if isinstance(raw, dict) else []
+    except (InterviewerUnavailable, ValueError) as exc:
+        log.info("checklist realisation fell back to template: %s", exc)
+        return fallback, False
+    if not validate_checklist(intro, phrases, items):
+        log.info("checklist output rejected by validator: %r %r", intro, phrases)
+        return fallback, False
+    return checklist_utterance(intro, phrases), True
+
+
+_CHECKLIST_EXTRACTION_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"item": {"type": "integer"}, **_EXTRACTION_SCHEMA["properties"]},  # type: ignore[dict-item]
+                "required": ["item", *_EXTRACTION_SCHEMA["required"]],  # type: ignore[misc]
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["items"],
+    "additionalProperties": False,
+}
+
+_CHECKLIST_EXTRACTION_SYSTEM = """\
+You interpret one spoken answer from a patient during a pre-operative \
+health questionnaire. Several yes/no questions were read to the patient \
+as one checklist. You are given each numbered question, what it means \
+clinically, and a transcript of the patient's reply (speech recognition \
+may contain small errors). You are not making clinical decisions; a \
+clinician reviews everything.
+
+""" + _EXTRACTION_SYSTEM[_EXTRACTION_SYSTEM.index("Fields:"):] + """
+
+This was a checklist: return exactly one entry per numbered question \
+("item" is its number), each with the fields above, judged for that item \
+alone.
+- "No" / "none of those" / "no to all" for the whole list: every item is \
+NEGATED, explicit.
+- Names some items with "only" / "just" ("just the asthma"): those are \
+AFFIRMED and the rest NEGATED, explicit.
+- Names some items without saying the rest don't apply ("I had a heart \
+attack"): those are AFFIRMED; for every other item set answered false \
+and needs_clarification true, so it is asked again on its own.
+- Anything unclear about an item: answered false for that item."""
+
+
+def extract_checklist(
+    client: LLMClient | None,
+    items: list[ChecklistItem],
+    *,
+    asked: str,
+    transcript: str,
+    recent_turns: list[tuple[str, str]] | None = None,
+) -> dict[str, ExtractionCandidate]:
+    """LLM-001 for a checklist: one candidate per item, keyed by the
+    caller's concept codes (the model only numbers items, so it can't
+    answer anything that wasn't asked). Items it leaves out, or numbers
+    twice, get no candidate."""
+    if client is None:
+        raise InterviewerUnavailable("no LLM client configured (ANTHROPIC_API_KEY unset)")
+    context = ""
+    if recent_turns:
+        context = "Earlier in this exchange:\n" + "\n".join(f"{s}: {t}" for s, t in recent_turns) + "\n\n"
+    numbered = "\n".join(
+        f"{n}. {item.question} (concept: {item.concept_label}; clinical meaning: "
+        f"{item.clinical_definition or item.concept_label})"
+        for n, item in enumerate(items, 1)
+    )
+    user = (f"What the patient heard: {asked}\n\nQuestions:\n{numbered}\n\n{context}"
+            f"Patient's reply (transcript): {transcript}")
+    last_error: Exception | None = None
+    for _attempt in range(2):
+        try:
+            raw = structured_call(client, system=_CHECKLIST_EXTRACTION_SYSTEM, user=user,
+                                  schema=_CHECKLIST_EXTRACTION_SCHEMA, max_tokens=4096)
+            entries = raw["items"] if isinstance(raw, dict) else None
+            if not isinstance(entries, list):
+                raise ValueError("no items array")
+            by_number: dict[int, list[ExtractionCandidate]] = {}
+            for entry in entries:
+                number = entry.get("item") if isinstance(entry, dict) else None
+                candidate = ExtractionCandidate.model_validate(
+                    {k: v for k, v in entry.items() if k != "item"})
+                by_number.setdefault(number, []).append(candidate)
+            return {
+                item.concept_code: found[0]
+                for n, item in enumerate(items, 1)
+                if len(found := by_number.get(n, [])) == 1
+            }
+        except (ValueError, ValidationError, KeyError, AttributeError) as exc:
+            last_error = exc
+            log.warning("LLM-001 checklist output failed validation: %s", exc)
+    raise InterviewerUnavailable("checklist extraction output failed validation twice") from last_error

@@ -101,7 +101,8 @@ class InterviewQuestion(BaseModel):
     is needed to ask it -- never gaps, facts or other clinical state."""
 
     action_id: uuid.UUID
-    concept_id: str
+    concept_id: str  # the first (or only) concept asked
+    concept_ids: list[str] = []  # every concept in a checklist
     question: str
     reask: bool = False
 
