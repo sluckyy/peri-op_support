@@ -63,6 +63,23 @@ _VERIFICATION_TEXT = {
     VerificationState.CONFLICTED: "conflicting sources",
     VerificationState.UNKNOWN: "unknown",
 }
+_SOURCE_TEXT = {"PATIENT": "patient-reported", "PROXY": "reported by a carer", "EMR": "from the record",
+                "CLINICIAN": "clinician-entered", "DEVICE": "device reading", "DOCUMENT": "from a document"}
+
+
+def _verification(fact: WorkingFact, supporting: list[Assertion]) -> str:
+    """Verification state, saying where an unverified answer came from
+    (the patient, the booking record...) and whether it was filled in from
+    an earlier answer by the same-question map."""
+    text = _VERIFICATION_TEXT[fact.verification_state]
+    if fact.verification_state is VerificationState.UNCONFIRMED and supporting:
+        origins = sorted({_SOURCE_TEXT.get(a.source.source_type, a.source.source_type.lower()) for a in supporting})
+        text = f"{' and '.join(origins)}, unverified"
+    if supporting and all((a.provenance or {}).get("derived_from_assertion_id") for a in supporting):
+        text += " · filled in from an earlier answer to the same question"
+    return text
+
+
 _SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MODERATE": 2, "LOW": 3}
 _TASK_SEVERITY = {"CRITICAL": "CRITICAL", "URGENT": "HIGH", "ROUTINE": "MODERATE"}
 
@@ -283,7 +300,7 @@ def build_clinical_summary(
         if fact.verification_state is VerificationState.CONFLICTED:
             finding = Finding(concept_id=concept_id, concept=concept, domain=domain,
                               answer="Conflicting sources — see Needs attention",
-                              verification=_VERIFICATION_TEXT[fact.verification_state],
+                              verification=_verification(fact, supporting),
                               safety_critical=critical, sources=[_source(a) for a in supporting])
             section.conflicting.append(finding)
             counts["conflicting"] += 1
@@ -295,7 +312,7 @@ def build_clinical_summary(
         finding = Finding(
             concept_id=concept_id, concept=concept, domain=domain, answer=answer,
             detail=value if value and value != answer else None,
-            verification=_VERIFICATION_TEXT[fact.verification_state],
+            verification=_verification(fact, supporting),
             safety_critical=critical, sources=[_source(a) for a in supporting],
         )
         if state in _POSITIVE_STATES:

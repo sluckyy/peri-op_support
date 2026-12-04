@@ -235,3 +235,18 @@ audio to the browser vendor — demo data only.
   --name my-ip --start-ip-address <ip> --end-ip-address <ip>`, and
   remove it again afterward) or spin up a throwaway psql-capable job the
   same way the migrator above does.
+
+## Screens
+
+- `/` — choose patient or clinician.
+- `/patient` — the patient's interview, phone-friendly. A clinician's invite
+  link is `/patient?session=<id>`; the patient can pause and reopen it.
+  Without a link, a patient can self-start (age is then self-declared).
+- `/staff` — clinician dashboard (sign-in required): invite a patient and
+  get their link, list of sessions with alert badges, and for the selected
+  session the pre-op summary, the live conversation and the audit trail
+  (refreshes every 5 seconds).
+- `/engine` — the original everything-on-one-page view, for developers.
+
+The server returns the app for any of these paths, and old `/?session=`
+links redirect to `/patient`.

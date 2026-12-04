@@ -436,3 +436,19 @@ def test_going_back_to_a_checklist_replaces_each_item_answer(client, db_conninfo
     replaced = {a.supersedes_assertion_id for a in answers if a.supersedes_assertion_id}
     assert len(answers) == 2 * len(checklist["concept_ids"])
     assert replaced == {a.assertion_id for a in answers if a.concept.original_text == "yes"}
+
+
+def test_staff_see_sessions_with_activity_and_the_transcript(client):
+    session_id = _active_session(client)
+    first = client.post(f"/api/sessions/{session_id}/interview/next").json()["next"]
+    _answer(client, session_id, first, "Jane Citizen")
+
+    assert client.get("/api/sessions").status_code == 401
+    assert client.get(f"/api/sessions/{session_id}/transcript").status_code == 401
+    headers = _staff_headers(client)
+    rows = {r["session_id"]: r for r in client.get("/api/sessions", headers=headers).json()}
+    row = rows[session_id]
+    assert row["status"] == "ACTIVE" and row["questions_asked"] == 2 and row["answers"] >= 2  # age + name
+    transcript = client.get(f"/api/sessions/{session_id}/transcript", headers=headers).json()
+    assert [(t["speaker"], t["content"]) for t in transcript[:3]] == [
+        ("AGENT", first["question"]), ("PATIENT", "Jane Citizen"), ("AGENT", transcript[2]["content"])]

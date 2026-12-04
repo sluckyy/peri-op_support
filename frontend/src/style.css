@@ -136,3 +136,9 @@ code {
   border-radius: 4px;
   padding: 0.1rem 0.3rem;
 }
+
+button.secondary {
+  background: var(--card-bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+}

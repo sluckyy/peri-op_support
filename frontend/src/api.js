@@ -65,6 +65,10 @@ export const api = {
 
   getSession: (sessionId) => request(`/sessions/${sessionId}`),
 
+  listSessions: () => request('/sessions'),
+
+  getTranscript: (sessionId) => request(`/sessions/${sessionId}/transcript`),
+
   interviewBack: (sessionId, payload) =>
     request(`/sessions/${sessionId}/interview/back`, { method: 'POST', body: JSON.stringify(payload) }),
 

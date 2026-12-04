@@ -2,7 +2,11 @@
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { api, formatApiError } from '../api.js'
 
-const props = defineProps({ sessionId: { type: String, required: true } })
+const props = defineProps({
+  sessionId: { type: String, required: true },
+  // The patient's own screen: bigger touch targets, taller conversation.
+  patient: { type: Boolean, default: false },
+})
 const emit = defineEmits(['answered', 'unavailable'])
 
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition
@@ -321,7 +325,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="card">
+  <section class="card" :class="{ 'for-patient': patient }">
     <h2>Talk to the pre-op assistant</h2>
     <p class="hint">
       An AI assistant asks your pre-operative questions out loud and listens to your answers.
@@ -405,6 +409,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.for-patient .log {
+  max-height: 55vh;
+}
+.for-patient .bubble {
+  font-size: 1.05rem;
+}
+.for-patient .mic {
+  font-size: 1.15rem;
+  padding: 0.85rem 1.3rem;
+}
+.for-patient .answer-row input {
+  font-size: 1.05rem;
+  padding: 0.65rem;
+}
+.for-patient .controls button {
+  padding: 0.65rem 1rem;
+}
 .progress {
   margin: 0.3rem 0 0.5rem;
 }
