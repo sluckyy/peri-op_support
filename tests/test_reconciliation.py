@@ -194,3 +194,24 @@ def test_no_assertion_is_ever_dropped():
         referenced_ids.update(conflict.assertion_ids)
 
     assert referenced_ids == {a.assertion_id for a in assertions}
+
+
+def test_a_changed_answer_supersedes_without_a_conflict_and_retires_its_duplicate():
+    from periop_core.reconciliation import current, superseded_ids
+
+    sid = uuid.uuid4()
+    old = _assertion(sid, "CARD-001", AssertionState.NEGATED, None, "PATIENT", Speaker.PATIENT)
+    filled = _assertion(sid, "OSA-007", AssertionState.NEGATED, None, "PATIENT", Speaker.PATIENT)
+    filled = filled.model_copy(update={"provenance": {"derived_from_assertion_id": str(old.assertion_id)}})
+    new = _assertion(sid, "CARD-001", AssertionState.AFFIRMED, "yes", "PATIENT", Speaker.PATIENT)
+    new = new.model_copy(update={"supersedes_assertion_id": old.assertion_id})
+
+    assert superseded_ids([old, filled, new]) == {old.assertion_id, filled.assertion_id}
+    assert current([old, filled, new]) == [new]
+
+    facts, conflicts = reconcile([old, filled, new])
+    assert conflicts == []
+    [fact] = facts  # OSA-007 has no current answer left, so it is open again
+    assert fact.concept.code == "CARD-001"
+    assert fact.supporting_assertion_ids == [new.assertion_id]
+    assert fact.superseded_assertion_ids == [old.assertion_id]

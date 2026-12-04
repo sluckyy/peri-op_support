@@ -63,6 +63,11 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  getSession: (sessionId) => request(`/sessions/${sessionId}`),
+
+  interviewBack: (sessionId, payload) =>
+    request(`/sessions/${sessionId}/interview/back`, { method: 'POST', body: JSON.stringify(payload) }),
+
   interviewNext: (sessionId, modality) =>
     request(`/sessions/${sessionId}/interview/next?modality=${modality}`, { method: 'POST' }),
 

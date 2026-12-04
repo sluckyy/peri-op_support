@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import SessionSetup from './components/SessionSetup.vue'
 import AssertionForm from './components/AssertionForm.vue'
 import VoiceInterview from './components/VoiceInterview.vue'
@@ -28,7 +28,42 @@ function reloadStaffPanels() {
   clinicalPanel.value?.load()
 }
 
+// The session lives in the page address (?session=…), so closing the page,
+// a reload or a dropped connection doesn't lose the patient's place.
+const reopened = ref(false)
+
+function rememberSession(id) {
+  const url = new URL(window.location.href)
+  if (id) url.searchParams.set('session', id)
+  else url.searchParams.delete('session')
+  window.history.replaceState(null, '', url)
+}
+
+onMounted(async () => {
+  const id = new URL(window.location.href).searchParams.get('session')
+  if (!id) return
+  try {
+    const found = await api.getSession(id)
+    if (found.status === 'ACTIVE') {
+      reopened.value = true
+      await onSessionReady(found)
+    } else {
+      rememberSession(null)
+    }
+  } catch (e) {
+    rememberSession(null) // unknown or malformed id: start fresh
+  }
+})
+
+function startNewSession() {
+  rememberSession(null)
+  reopened.value = false
+  session.value = null
+  summary.value = null
+}
+
 async function onSessionReady(activatedSession) {
+  rememberSession(activatedSession.session_id)
   session.value = activatedSession
   summary.value = null
   if (staffUsername.value) {
@@ -91,7 +126,12 @@ async function signOut() {
       </p>
     </header>
 
-    <SessionSetup @session-ready="onSessionReady" />
+    <section v-if="reopened && session" class="card">
+      <h2>1. Session</h2>
+      <p>Continuing your session — your answers so far are saved.</p>
+      <button class="secondary" @click="startNewSession">Start a new session instead</button>
+    </section>
+    <SessionSetup v-else @session-ready="onSessionReady" />
 
     <template v-if="session">
       <VoiceInterview

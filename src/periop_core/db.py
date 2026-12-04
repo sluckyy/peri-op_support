@@ -246,6 +246,12 @@ def replace_reconciliation_state(
                 "VALUES (%s, %s, %s)",
                 (fact.fact_id, assertion_id, FactAssertionRole.DISSENTS.value),
             )
+        for assertion_id in fact.superseded_assertion_ids:
+            conn.execute(
+                "INSERT INTO fact_assertion_link (fact_id, assertion_id, role) "
+                "VALUES (%s, %s, %s)",
+                (fact.fact_id, assertion_id, FactAssertionRole.SUPERSEDES.value),
+            )
 
     for conflict in conflicts:
         conn.execute(
@@ -285,6 +291,7 @@ def list_working_facts(conn: psycopg.Connection, session_id: uuid.UUID) -> list[
         ).fetchall()
         supporting = [a for a, role in links if role == FactAssertionRole.SUPPORTS.value]
         dissenting = [a for a, role in links if role == FactAssertionRole.DISSENTS.value]
+        superseded = [a for a, role in links if role == FactAssertionRole.SUPERSEDES.value]
         facts.append(
             WorkingFact(
                 fact_id=row[0],
@@ -296,6 +303,7 @@ def list_working_facts(conn: psycopg.Connection, session_id: uuid.UUID) -> list[
                 version=row[6],
                 supporting_assertion_ids=supporting,
                 dissenting_assertion_ids=dissenting,
+                superseded_assertion_ids=superseded,
             )
         )
     return facts

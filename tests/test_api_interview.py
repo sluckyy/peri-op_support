@@ -352,3 +352,87 @@ def test_a_checklist_item_left_unclear_is_asked_on_its_own_next(client, db_conni
     with psycopg.connect(db_conninfo) as conn:
         codes = {a.concept.code for a in _patient_answers(conn, session_id)}
     assert first not in codes and set(rest) <= codes
+
+
+def test_every_question_says_how_far_through_the_patient_is(client):
+    session_id = _active_session(client)
+    first = client.post(f"/api/sessions/{session_id}/interview/next").json()["next"]
+    p1 = first["progress"]
+    assert (p1["topic"], p1["topic_number"], p1["topic_count"], p1["percent"]) == ("you and your operation", 1, 20, 0)
+    assert p1["questions_left"] > 50 and p1["minutes_left"] >= 1
+    second = _answer(client, session_id, first, "Jane Citizen")["next"]
+    p2 = second["progress"]
+    assert p2["questions_left"] == p1["questions_left"] - 1
+    assert p2["percent"] > 0
+
+
+def test_a_patient_who_leaves_picks_up_the_same_question(client, db_conninfo):
+    session_id = _active_session(client)
+    first = client.post(f"/api/sessions/{session_id}/interview/next").json()["next"]
+    second = _answer(client, session_id, first, "Jane Citizen")["next"]
+    with psycopg.connect(db_conninfo) as conn:
+        turns_before = len(db.list_turns(conn, uuid.UUID(session_id)))
+
+    resp = client.post(f"/api/sessions/{session_id}/interview/next").json()  # page reopened
+    assert resp["resumed"] is True
+    assert (resp["next"]["action_id"], resp["next"]["question"]) == (second["action_id"], second["question"])
+    with psycopg.connect(db_conninfo) as conn:
+        assert len(db.list_turns(conn, uuid.UUID(session_id))) == turns_before  # nothing re-asked or lost
+    assert _answer(client, session_id, resp["next"], "a knee replacement")["recorded"] is True
+
+
+def test_changing_the_last_answer_replaces_it_but_keeps_the_original(client, db_conninfo):
+    session_id = _active_session(client)
+    first = client.post(f"/api/sessions/{session_id}/interview/next").json()["next"]
+    second = _answer(client, session_id, first, "Jane Citizen")["next"]
+
+    resp = client.post(f"/api/sessions/{session_id}/interview/back", json={"action_id": second["action_id"]})
+    assert resp.status_code == 200, resp.text
+    redo = resp.json()["next"]
+    assert redo["going_back"] is True and redo["concept_ids"] == first["concept_ids"]
+    assert redo["question"] == "No problem, let's go back to that one. Can you tell me your full name and date of birth?"
+
+    after = _answer(client, session_id, redo, "Jane Smith")
+    assert after["recorded"] is True
+    # The question that was set aside comes back next.
+    assert after["next"]["concept_ids"] == second["concept_ids"]
+
+    with psycopg.connect(db_conninfo) as conn:
+        answers = [a for a in _patient_answers(conn, session_id) if a.concept.code == "CTX-001"]
+        facts = [f for f in db.list_working_facts(conn, uuid.UUID(session_id)) if f.concept.code == "CTX-001"]
+    old, new = answers
+    assert new.supersedes_assertion_id == old.assertion_id  # both kept
+    assert "changed answer" in new.provenance["entered_via"]
+    [fact] = facts
+    assert fact.supporting_assertion_ids == [new.assertion_id]
+    assert fact.superseded_assertion_ids == [old.assertion_id]
+    assert fact.verification_state.value != "CONFLICTED"  # a correction is not a conflict
+
+
+def test_there_is_nothing_to_go_back_to_on_the_first_question(client):
+    session_id = _active_session(client)
+    first = client.post(f"/api/sessions/{session_id}/interview/next").json()["next"]
+    resp = client.post(f"/api/sessions/{session_id}/interview/back", json={"action_id": first["action_id"]})
+    assert resp.status_code == 409
+
+
+def test_a_reopened_page_can_find_its_session(client):
+    session_id = _active_session(client)
+    resp = client.get(f"/api/sessions/{session_id}")
+    assert resp.status_code == 200 and resp.json()["status"] == "ACTIVE"
+
+
+def test_going_back_to_a_checklist_replaces_each_item_answer(client, db_conninfo):
+    session_id = _active_session(client)
+    checklist = _reach_first_checklist(client, session_id)
+    after = _answer(client, session_id, checklist, "yes")["next"]
+    redo = client.post(f"/api/sessions/{session_id}/interview/back",
+                       json={"action_id": after["action_id"]}).json()["next"]
+    assert redo["concept_ids"] == checklist["concept_ids"]
+    assert redo["question"].startswith("No problem, let's go back to that one. Please tell me if any of these")
+    assert _answer(client, session_id, redo, "actually none of those")["recorded"] is True
+    with psycopg.connect(db_conninfo) as conn:
+        answers = [a for a in _patient_answers(conn, session_id) if a.concept.code in checklist["concept_ids"]]
+    replaced = {a.supersedes_assertion_id for a in answers if a.supersedes_assertion_id}
+    assert len(answers) == 2 * len(checklist["concept_ids"])
+    assert replaced == {a.assertion_id for a in answers if a.concept.original_text == "yes"}
