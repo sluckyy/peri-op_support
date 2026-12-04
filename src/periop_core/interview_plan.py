@@ -148,3 +148,41 @@ def predicted_next(
         if step and step not in out:
             out.append(step)
     return out
+
+
+def estimate_turns(remaining: list[str], answered: set[str], *, no_regroup: set[str] = frozenset()) -> int:
+    """How many more turns (questions or checklists) if everything left is
+    answered "no" -- the shortest route through the skip map."""
+    remaining, done, turns = list(remaining), set(answered), 0
+    rules = skip_map.approved_skip_rules()
+    while True:
+        skipped = skip_map.skipped_children(rules, done)
+        remaining = [c for c in remaining if c not in skipped]
+        step = next_step(remaining, done, no_regroup=no_regroup)
+        if not step:
+            return turns
+        turns += 1
+        done |= set(step)
+        remaining = [c for c in remaining if c not in step]
+
+
+SECONDS_PER_TURN = 15  # speaking, answering and the gap between: measured in browser runs
+
+
+def progress(step: list[str], remaining: list[str], answered: set[str], turns_done: int,
+             *, no_regroup: set[str] = frozenset()) -> dict:
+    """Progress for the step being asked (`remaining` excludes it)."""
+    labels = default_concept_labels()
+    domains = list(TOPIC_NAMES)
+    first = step[0]
+    optional = default_requirements()[first].requiredness is RequirementClass.O
+    domain = labels[first]["domain"]
+    left = 1 + estimate_turns(remaining, answered | set(step), no_regroup=no_regroup)
+    return {
+        "topic": "a few last, optional questions" if optional else topic_name(domain),
+        "topic_number": len(domains) if optional else domains.index(domain) + 1,
+        "topic_count": len(domains),
+        "questions_left": left,
+        "minutes_left": max(1, round(left * SECONDS_PER_TURN / 60)),
+        "percent": round(100 * turns_done / (turns_done + left)),
+    }

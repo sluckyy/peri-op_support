@@ -20,7 +20,11 @@ const typed = ref('')
 const error = ref(null)
 const safetyMessage = ref(null)
 const pendingNext = ref(null)
+const progress = ref(null)
 const log = ref(null)
+// Said instead of an answer: re-ask the previous question.
+const GO_BACK = /^(please )?(go back|change (my )?(last |previous )?answer|i want to change (my )?(last |previous )?answer|that'?s (wrong|not right)|i made a mistake)\b/i
+const canGoBack = computed(() => Boolean(current.value) && messages.value.some((m) => m.from === 'patient'))
 
 let recognition = null
 
@@ -159,6 +163,7 @@ let presented = 0
 async function present(question) {
   const token = ++presented
   current.value = question
+  if (question.progress) progress.value = question.progress
   addMessage('agent', question.question)
   if (voiceOn.value && canSpeak) {
     await speak(question.question)
@@ -187,6 +192,11 @@ async function start() {
   try {
     const resp = await api.interviewNext(props.sessionId, voiceOn.value ? 'VOICE' : 'TEXT')
     if (resp.done) return finish()
+    if (resp.resumed) {
+      const welcome = "Welcome back. Let's carry on where we left off."
+      addMessage('agent', welcome)
+      await speak(welcome)
+    }
     await present(resp.next)
   } catch (e) {
     handleError(e)
@@ -195,6 +205,10 @@ async function start() {
 
 async function submit(text, modality, confidence = null) {
   if (!current.value || !text.trim()) return
+  if (GO_BACK.test(text.trim()) && canGoBack.value) {
+    addMessage('patient', text)
+    return goBack()
+  }
   error.value = null
   stopListening()
   addMessage('patient', text)
@@ -213,6 +227,28 @@ async function submit(text, modality, confidence = null) {
     await present(resp.next)
   } catch (e) {
     handleError(e)
+  }
+}
+
+async function goBack() {
+  if (!current.value) return
+  error.value = null
+  stopListening()
+  if (canSpeak) window.speechSynthesis.cancel()
+  status.value = 'thinking'
+  try {
+    const resp = await api.interviewBack(props.sessionId, {
+      action_id: current.value.action_id,
+      modality: voiceOn.value ? 'VOICE' : 'TEXT',
+    })
+    await present(resp.next)
+  } catch (e) {
+    if (e?.status === 409) {
+      status.value = 'idle'
+      error.value = "There's no earlier answer to change yet."
+    } else {
+      handleError(e)
+    }
   }
 }
 
@@ -256,7 +292,7 @@ function endInterview() {
   if (canSpeak) window.speechSynthesis.cancel()
   current.value = null
   status.value = 'done'
-  addMessage('agent', 'Interview paused. You can continue at any time.')
+  addMessage('agent', 'Interview paused. You can continue at any time, even after closing this page.')
 }
 
 function toggleVoice() {
@@ -301,7 +337,7 @@ onBeforeUnmount(() => {
     </p>
 
     <div v-if="!started" class="controls">
-      <button @click="start">Start interview</button>
+      <button @click="start">Start or continue interview</button>
       <label v-if="canSpeak" class="toggle">
         <input v-model="voiceOn" type="checkbox" /> Speak questions aloud
       </label>
@@ -312,6 +348,13 @@ onBeforeUnmount(() => {
         <strong>Important</strong>
         <p>{{ safetyMessage }}</p>
         <button @click="continueAfterSafety">I'm OK — continue the questions</button>
+      </div>
+      <div v-if="progress" class="progress" aria-label="Interview progress">
+        <div class="bar"><span :style="{ width: progress.percent + '%' }"></span></div>
+        <small>
+          Topic {{ progress.topic_number }} of {{ progress.topic_count }}: {{ progress.topic }}
+          · about {{ progress.minutes_left }} min left
+        </small>
       </div>
       <div ref="log" class="log" aria-live="polite">
         <div v-for="(m, i) in messages" :key="i" class="bubble" :class="[m.from, { safety: m.safety }]">
@@ -346,7 +389,10 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="controls">
-        <button v-if="current" class="secondary" @click="endInterview">End interview</button>
+        <button v-if="canGoBack" class="secondary" :disabled="status === 'thinking'" @click="goBack">
+          ↩ Change my last answer
+        </button>
+        <button v-if="current" class="secondary" @click="endInterview">Pause</button>
         <button v-else-if="status === 'done'" class="secondary" @click="start">Continue</button>
         <button v-if="canSpeak" class="secondary" @click="toggleVoice">
           Voice: {{ voiceOn ? 'on' : 'off' }}
@@ -359,6 +405,24 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.progress {
+  margin: 0.3rem 0 0.5rem;
+}
+.progress .bar {
+  height: 0.45rem;
+  border-radius: 1rem;
+  background: var(--border);
+  overflow: hidden;
+}
+.progress .bar span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.4s ease;
+}
+.progress small {
+  color: var(--muted);
+}
 .controls {
   display: flex;
   gap: 0.6rem;

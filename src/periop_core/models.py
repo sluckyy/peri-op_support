@@ -182,6 +182,9 @@ class WorkingFact(BaseModel):
     version: int = 1
     supporting_assertion_ids: list[uuid.UUID]
     dissenting_assertion_ids: list[uuid.UUID] = Field(default_factory=list)
+    # Earlier answers to this concept that the patient changed: kept, never
+    # erased, but no longer part of the fact.
+    superseded_assertion_ids: list[uuid.UUID] = Field(default_factory=list)
 
     @field_validator("supporting_assertion_ids")
     @classmethod
@@ -391,6 +394,9 @@ class InterviewAction(BaseModel):
     # Delivered only if the answer leads to this target; else CANCELLED.
     prepared_for: uuid.UUID | None = None
     prepared_utterance: str | None = None
+    # Re-asks the action named here so the patient can change their answer;
+    # answers to this action supersede the ones given to that one.
+    corrects: uuid.UUID | None = None
 
 
 class Turn(BaseModel):

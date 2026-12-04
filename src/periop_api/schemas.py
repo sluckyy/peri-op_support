@@ -96,6 +96,19 @@ class AssertionRecordedResponse(BaseModel):
     safety_message: str | None = None
 
 
+class InterviewProgress(BaseModel):
+    """How far through the interview the patient is. Estimates assume the
+    rest is answered "no" (the shortest route), so they only ever err
+    towards "nearly done" by the few follow-ups a "yes" adds."""
+
+    topic: str  # spoken name, e.g. "your breathing"
+    topic_number: int
+    topic_count: int
+    questions_left: int  # turns, counting the current one
+    minutes_left: int
+    percent: int
+
+
 class InterviewQuestion(BaseModel):
     """One question for the patient. Patient-facing, so carries only what
     is needed to ask it -- never gaps, facts or other clinical state."""
@@ -105,11 +118,19 @@ class InterviewQuestion(BaseModel):
     concept_ids: list[str] = []  # every concept in a checklist
     question: str
     reask: bool = False
+    going_back: bool = False  # re-asking the previous question to change its answer
+    progress: InterviewProgress | None = None
 
 
 class InterviewNextResponse(BaseModel):
     done: bool
     next: InterviewQuestion | None = None
+    resumed: bool = False  # the question that was waiting when the patient left
+
+
+class InterviewBackRequest(BaseModel):
+    action_id: uuid.UUID  # the question currently being asked
+    modality: Modality = Modality.TEXT
 
 
 class InterviewAnswerRequest(BaseModel):

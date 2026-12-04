@@ -21,6 +21,7 @@ from periop_core import (
     escalation,
     interview_plan,
     model_layer_db,
+    reconciliation,
     skip_map,
 )
 from periop_core.attention import AttentionCandidate, AttentionFactors, select_working_set
@@ -57,6 +58,7 @@ from periop_core.interview_llm import (
     llm_model,
     realise_checklist,
     realise_question,
+    template_checklist,
     validate_candidate,
 )
 from periop_core.model_layer import (
@@ -115,8 +117,10 @@ from periop_api.schemas import (
     HumourCheckRequest,
     HumourCheckResponse,
     InterviewAnswerRequest,
+    InterviewBackRequest,
     InterviewAnswerResponse,
     InterviewNextResponse,
+    InterviewProgress,
     InterviewQuestion,
     LoginRequest,
     LoginResponse,
@@ -291,6 +295,13 @@ def create_session_endpoint(
     return session
 
 
+@app.get("/api/sessions/{session_id}", response_model=Session)
+def get_session_endpoint(session_id: uuid.UUID, conn: psycopg.Connection = Depends(get_conn)):
+    """Patient-facing, like POST /api/sessions (which returns the same
+    object): lets a reopened page carry on with its session."""
+    return _get_session_or_404(conn, session_id)
+
+
 @app.post("/api/sessions/{session_id}/notice", response_model=Session)
 def acknowledge_notice_endpoint(
     session_id: uuid.UUID, conn: psycopg.Connection = Depends(get_conn)
@@ -394,10 +405,11 @@ def _record_assertions(
 ) -> tuple[SessionSummary, list[tuple[str, str]]]:
     """_record_assertion for several answers at once (a checklist): one
     escalation pass and one recompute for the lot."""
-    answered = {a.concept.code for a in db.list_assertions(conn, session_id)}
     for assertion in assertions:
         _insert_and_audit(conn, assertion)
-        answered.add(assertion.concept.code)
+    # After inserting: a changed answer retires what was derived from the
+    # old one, so the duplicate is filled again from the new answer.
+    answered = {a.concept.code for a in reconciliation.current(db.list_assertions(conn, session_id))}
     for assertion in assertions:
         for d in equivalence.derivations(equivalence.approved_equivalence_rules(), assertion):
             if d.target not in answered:
@@ -422,6 +434,8 @@ def _insert_and_audit(conn: psycopg.Connection, assertion: Assertion) -> None:
                 "source_type": assertion.source.source_type,
                 "speaker": assertion.source.speaker.value,
                 "entered_via": assertion.provenance.get("entered_via"),
+                "supersedes_assertion_id": str(assertion.supersedes_assertion_id)
+                if assertion.supersedes_assertion_id else None,
             },
         ),
     )
@@ -432,7 +446,8 @@ def _raise_escalations(conn: psycopg.Connection, session_id: uuid.UUID) -> list[
     concept (deterministic task ids make this idempotent), audited with
     the assertions that triggered it. See periop_core.escalation."""
     urgent: list[tuple[str, str]] = []
-    triggered = escalation.evaluate(escalation.approved_escalation_rules(), db.list_assertions(conn, session_id))
+    triggered = escalation.evaluate(escalation.approved_escalation_rules(),
+                                    reconciliation.current(db.list_assertions(conn, session_id)))
     for esc in triggered:
         task = escalation.task_for(session_id, esc)
         if not db.insert_task_if_absent(conn, task):
@@ -557,6 +572,28 @@ def _await_prepared(conn: psycopg.Connection, action_id: uuid.UUID) -> str | Non
     return None
 
 
+def _turns_done(conn: psycopg.Connection, session_id: uuid.UUID) -> int:
+    """Questions and checklists delivered so far (not safety messages)."""
+    return conn.execute(
+        "SELECT count(*) FROM interview_action WHERE session_id = %s AND status = 'DELIVERED' "
+        "AND action_type <> 'INTERRUPT_FOR_SAFETY'",
+        (session_id,),
+    ).fetchone()[0]
+
+
+def _progress(conn: psycopg.Connection, session_id: uuid.UUID, gaps: list[GapWithLabel],
+              step: list[str]) -> InterviewProgress:
+    asked = db.asked_targets(conn, session_id)
+    in_checklist = db.checklist_targets(conn, session_id)
+    has_answer = {a.concept.code for a in reconciliation.current(db.list_assertions(conn, session_id))}
+    remaining = [c for c in interview_plan.ordered_candidates(
+        [g.requirement_id for g in gaps], exclude=asked | has_answer) if c not in step]
+    not_yet_answered = {g.requirement_id for g in gaps if g.gap.gap_type is GapType.MISSING} - asked - has_answer
+    answered = set(default_requirements()) - not_yet_answered
+    done = max(0, _turns_done(conn, session_id) - 1)  # the current step is already delivered
+    return InterviewProgress(**interview_plan.progress(step, remaining, answered, done, no_regroup=in_checklist))
+
+
 def _ask(
     conn: psycopg.Connection,
     action: InterviewAction,
@@ -642,7 +679,7 @@ def _next_question(
     InterviewAction is persisted before any LLM generation (INV-007)."""
     asked = db.asked_targets(conn, session_id)
     in_checklist = db.checklist_targets(conn, session_id)
-    assertions = db.list_assertions(conn, session_id)
+    assertions = reconciliation.current(db.list_assertions(conn, session_id))
     has_answer = {a.concept.code for a in assertions if a.concept.code}
     candidates = interview_plan.ordered_candidates([g.requirement_id for g in gaps], exclude=asked | has_answer)
     not_yet_answered = {g.requirement_id for g in gaps if g.gap.gap_type is GapType.MISSING} - asked - has_answer
@@ -663,6 +700,7 @@ def _next_question(
         db.insert_interview_action(conn, action)
     question = _ask(conn, action, client, modality,
                     previous_action=previous_action, previous_recorded=previous_recorded)
+    question.progress = _progress(conn, session_id, gaps, step)
 
     if background is not None and client is not None:
         negated = {a.concept.code for a in assertions if a.assertion_state is AssertionState.NEGATED}
@@ -692,10 +730,90 @@ def interview_next_endpoint(
     if client is None:
         raise HTTPException(status_code=503, detail=_INTERVIEW_UNAVAILABLE)
     summary = _recompute_and_summarise(conn, session_id)
+    waiting = _waiting_question(conn, session_id)
+    if waiting is not None:
+        # The patient left (closed the page, lost signal) with a question
+        # unanswered: pick up exactly where they were.
+        action, text = waiting
+        question = InterviewQuestion(action_id=action.action_id, concept_id=action.targets[0],
+                                     concept_ids=list(action.targets), question=text,
+                                     going_back=action.corrects is not None,
+                                     progress=_progress(conn, session_id, summary.gaps, list(action.targets)))
+        return InterviewNextResponse(done=False, next=question, resumed=True)
     question = _next_question(conn, session_id, summary.gaps, client, modality,
                               previous_action=None, previous_recorded=None, background=background)
     conn.commit()  # the background wording task writes to rows created here
     return InterviewNextResponse(done=question is None, next=question)
+
+
+def _waiting_question(conn: psycopg.Connection, session_id: uuid.UUID) -> tuple[InterviewAction, str] | None:
+    """The question asked last, if the patient hasn't answered it yet."""
+    turns = db.list_turns(conn, session_id)
+    if not turns or turns[-1].speaker is not Speaker.AGENT or turns[-1].action_id is None:
+        return None
+    action = db.get_interview_action(conn, turns[-1].action_id)
+    if action.action_type is ActionType.INTERRUPT_FOR_SAFETY or action.status is not InterviewActionStatus.DELIVERED:
+        return None
+    return action, turns[-1].content
+
+
+def _question_actions_in_order(conn: psycopg.Connection, session_id: uuid.UUID) -> list[InterviewAction]:
+    """Delivered questions/checklists, in the order first asked."""
+    seen: dict[uuid.UUID, InterviewAction] = {}
+    for turn in db.list_turns(conn, session_id):
+        if turn.speaker is Speaker.AGENT and turn.action_id and turn.action_id not in seen:
+            action = db.get_interview_action(conn, turn.action_id)
+            if action.action_type is not ActionType.INTERRUPT_FOR_SAFETY:
+                seen[turn.action_id] = action
+    return list(seen.values())
+
+
+@app.post("/api/sessions/{session_id}/interview/back", response_model=InterviewNextResponse)
+def interview_back_endpoint(
+    session_id: uuid.UUID,
+    body: InterviewBackRequest,
+    conn: psycopg.Connection = Depends(get_conn),
+):
+    """"Change my last answer": re-ask the previous question (the plain
+    dataset wording) as a new action that corrects it. The current question is set aside
+    (CANCELLED) and comes back afterwards. Nothing is erased: answers to
+    the re-asked question supersede the earlier ones, which stay on record."""
+    session = _get_session_or_404(conn, session_id)
+    _require_active(session)
+    waiting = _waiting_question(conn, session_id)
+    if waiting is None or waiting[0].action_id != body.action_id:
+        raise HTTPException(status_code=409, detail="That is not the question currently being asked")
+    current = waiting[0]
+    actions = _question_actions_in_order(conn, session_id)
+    # Going back from a re-asked question goes back past the one it re-asks.
+    ids = [a.action_id for a in actions]
+    anchor = ids.index(current.corrects) if current.corrects in ids else ids.index(current.action_id)
+    corrected = {a.corrects for a in actions if a.corrects}
+    earlier = [a for a in actions[:anchor]
+               if a.status is InterviewActionStatus.DELIVERED and a.action_id not in corrected]
+    if not earlier:
+        raise HTTPException(status_code=409, detail="There is no earlier question to go back to")
+    previous = earlier[-1]
+    db.set_interview_action_status(conn, current.action_id, InterviewActionStatus.CANCELLED)
+    for selected in db.list_selected_actions(conn, session_id):
+        db.set_interview_action_status(conn, selected.action_id, InterviewActionStatus.CANCELLED)
+    redo = previous.model_copy(update={
+        "action_id": uuid.uuid4(), "status": InterviewActionStatus.SELECTED, "corrects": previous.action_id,
+        "prepared_for": None, "prepared_utterance": None,
+        "purpose": f"Patient asked to change their answer to: {previous.purpose}",
+    })
+    db.insert_interview_action(conn, redo)
+    # The plain question (no greeting or topic signpost this time).
+    plain = (template_checklist(_checklist_items(list(previous.targets))) if len(previous.targets) > 1
+             else previous.fallback or default_concept_labels()[previous.targets[0]]["patient_question"])
+    text = "No problem, let's go back to that one. " + plain
+    db.insert_turn(conn, Turn(session_id=session_id, action_id=redo.action_id, speaker=Speaker.AGENT,
+                              modality=body.modality, content=text))
+    db.set_interview_action_status(conn, redo.action_id, InterviewActionStatus.DELIVERED)
+    summary = _recompute_and_summarise(conn, session_id)
+    return InterviewNextResponse(done=False, next=InterviewQuestion(
+        action_id=redo.action_id, concept_id=redo.targets[0], concept_ids=list(redo.targets), question=text,
+        going_back=True, progress=_progress(conn, session_id, summary.gaps, list(redo.targets))))
 
 
 @app.post("/api/sessions/{session_id}/interview/answer", response_model=InterviewAnswerResponse)
@@ -773,6 +891,20 @@ def interview_answer_endpoint(
             )
             for answer in answers
         ]
+        if action.corrects is not None:
+            # A changed answer replaces the one given to the corrected
+            # question (per concept); an item not re-answered keeps its
+            # earlier answer.
+            earlier = {a.concept.code: a for a in reconciliation.current(db.list_assertions(conn, session_id))
+                       if (a.provenance or {}).get("action_id") == str(action.corrects)}
+            assertions = [
+                a.model_copy(update={
+                    "supersedes_assertion_id": earlier[a.concept.code].assertion_id,
+                    "provenance": {**a.provenance, "entered_via": a.provenance["entered_via"] + " (changed answer)",
+                                   "corrects_action_id": str(action.corrects)},
+                }) if a.concept.code in earlier else a
+                for a in assertions
+            ]
         summary, urgent = _record_assertions(conn, session_id, assertions)
         safety_message = _deliver_safety_interrupts(conn, session_id, urgent, body.modality)
         question = _next_question(conn, session_id, summary.gaps, client, body.modality,
@@ -1765,5 +1897,21 @@ _frontend_dist = os.environ.get(
     "PERIOP_FRONTEND_DIST",
     str(pathlib.Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"),
 )
+
+
+class _FrontendFiles(StaticFiles):
+    """The built UI. index.html must never be cached, or browsers keep
+    showing the old version after a deploy; the files it loads have a
+    content hash in their names (Vite), so they can be cached for good."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if path.startswith("assets/"):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 if os.path.isdir(_frontend_dist):
-    app.mount("/", StaticFiles(directory=_frontend_dist, html=True), name="frontend")
+    app.mount("/", _FrontendFiles(directory=_frontend_dist, html=True), name="frontend")

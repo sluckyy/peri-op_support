@@ -32,6 +32,8 @@ def _postgres_reachable() -> bool:
 @pytest.fixture(scope="session")
 def db_conninfo():
     if not _postgres_reachable():
+        if os.environ.get("PERIOP_REQUIRE_DB"):  # CI: a missing database is a failure
+            pytest.fail(f"PERIOP_REQUIRE_DB is set but Postgres is unreachable at {ADMIN_CONNINFO!r}")
         pytest.skip("No local Postgres reachable for DB-backed tests")
 
     with psycopg.connect(ADMIN_CONNINFO, autocommit=True) as admin_conn:

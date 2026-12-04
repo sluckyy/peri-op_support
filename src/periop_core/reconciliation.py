@@ -135,6 +135,28 @@ def _values_agree(a: Assertion, b: Assertion) -> bool:
     return a.value == b.value
 
 
+def superseded_ids(assertions: list[Assertion]) -> set[uuid.UUID]:
+    """Assertions replaced by a later one -- the patient changed their
+    answer -- plus anything the same-question map derived from them (a
+    filled-in duplicate stops counting once its source is replaced)."""
+    out = {a.supersedes_assertion_id for a in assertions if a.supersedes_assertion_id}
+    changed = True
+    while changed:
+        changed = False
+        for a in assertions:
+            source = (a.provenance or {}).get("derived_from_assertion_id")
+            if a.assertion_id not in out and source and uuid.UUID(str(source)) in out:
+                out.add(a.assertion_id)
+                changed = True
+    return out
+
+
+def current(assertions: list[Assertion]) -> list[Assertion]:
+    """The assertions that still count (not superseded)."""
+    gone = superseded_ids(assertions)
+    return [a for a in assertions if a.assertion_id not in gone]
+
+
 def reconcile(
     assertions: list[Assertion],
     source_authority_matrix: dict[str, SourceAuthorityRule] | None = None,
@@ -142,8 +164,10 @@ def reconcile(
 ) -> tuple[list[WorkingFact], list[Conflict]]:
     """Group assertions by concept identity and produce WorkingFacts and
     Conflicts. Never drops an assertion (INV-002/INV-004 spirit): every
-    assertion ends up referenced by exactly one WorkingFact's supporting
-    or dissenting list.
+    assertion ends up referenced by exactly one WorkingFact's supporting,
+    dissenting or superseded list -- except superseded assertions of a
+    concept with no current answer left, which stay in the store and
+    audit trail only.
 
     A disagreeing group always becomes an OPEN Conflict plus a CONFLICTED
     WorkingFact -- materiality classification (step 6) only decides the
@@ -163,9 +187,16 @@ def reconcile(
     if now is None:
         now = datetime.utcnow()
 
+    # A superseded assertion (the patient changed their answer) is kept --
+    # in the store, the audit trail, and on its concept's WorkingFact as
+    # superseded -- but no longer takes part in agreement/conflict. A
+    # concept whose every assertion was superseded has no WorkingFact
+    # (INV-003) and so is open again.
+    gone = superseded_ids(assertions)
     groups: dict[str, list[Assertion]] = defaultdict(list)
+    replaced: dict[str, list[Assertion]] = defaultdict(list)
     for a in assertions:
-        groups[_concept_key(a)].append(a)
+        (replaced if a.assertion_id in gone else groups)[_concept_key(a)].append(a)
 
     working_facts: list[WorkingFact] = []
     conflicts: list[Conflict] = []
@@ -190,6 +221,7 @@ def reconcile(
                     freshness=freshness,
                     supporting_assertion_ids=[a.assertion_id for a in group],
                     dissenting_assertion_ids=[],
+                    superseded_assertion_ids=[a.assertion_id for a in replaced.get(concept_key, [])],
                 )
             )
             continue
@@ -220,6 +252,7 @@ def reconcile(
                 # erased; the Conflict object is the record of dissent.
                 supporting_assertion_ids=[a.assertion_id for a in group],
                 dissenting_assertion_ids=[],
+                superseded_assertion_ids=[a.assertion_id for a in replaced.get(concept_key, [])],
             )
         )
 
