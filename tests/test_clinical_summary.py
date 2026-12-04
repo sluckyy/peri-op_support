@@ -152,3 +152,13 @@ def test_concurrent_recomputes_for_one_session_are_serialised(client, db_conninf
         first.commit()
         _recompute_and_summarise(second, sid)  # free once the first transaction ends
         second.commit()
+
+
+def test_findings_say_where_an_unverified_answer_came_from(client):
+    sid = _session(client)  # age 61 from the booking feed
+    _say(client, sid, "CARD-001", "AFFIRMED", words="yes, on tablets")  # fills OSA-007 (EQ-01)
+    s = client.get(f"/api/sessions/{sid}/clinical-summary", headers=_staff(client)).json()
+    findings = {f["concept_id"]: f for d in s["domains"] for f in d["positives"] + d["negatives"]}
+    assert findings["OSA-009"]["verification"] == "from the record, unverified"
+    assert findings["CARD-001"]["verification"] == "patient-reported, unverified"
+    assert findings["OSA-007"]["verification"].endswith("filled in from an earlier answer to the same question")

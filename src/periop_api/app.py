@@ -11,6 +11,7 @@ import psycopg
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from periop_core import (
     audit_db,
@@ -122,6 +123,8 @@ from periop_api.schemas import (
     InterviewNextResponse,
     InterviewProgress,
     InterviewQuestion,
+    SessionOverview,
+    TranscriptTurn,
     LoginRequest,
     LoginResponse,
     PromoteHypothesisRequest,
@@ -293,6 +296,33 @@ def create_session_endpoint(
             provenance={"entered_via": "session intake (eligibility check)", "age_source": body.age_source},
         ))
     return session
+
+
+@app.get("/api/sessions", response_model=list[SessionOverview])
+def list_sessions_endpoint(
+    conn: psycopg.Connection = Depends(get_conn),
+    current_user: User = Depends(require_auth),
+):
+    """Clinician dashboard: recent sessions, most recently active first."""
+    return db.list_session_overviews(conn)
+
+
+@app.get("/api/sessions/{session_id}/transcript", response_model=list[TranscriptTurn])
+def get_transcript_endpoint(
+    session_id: uuid.UUID,
+    conn: psycopg.Connection = Depends(get_conn),
+    current_user: User = Depends(require_auth),
+):
+    """The conversation as the patient had it, in order -- including the
+    approved safety messages they were shown."""
+    _get_session_or_404(conn, session_id)
+    safety = {r[0] for r in conn.execute(
+        "SELECT action_id FROM interview_action WHERE session_id = %s AND action_type = 'INTERRUPT_FOR_SAFETY'",
+        (session_id,),
+    ).fetchall()}
+    return [TranscriptTurn(speaker=t.speaker, content=t.content, modality=t.modality, occurred_at=t.occurred_at,
+                           safety_message=t.action_id in safety)
+            for t in db.list_turns(conn, session_id)]
 
 
 @app.get("/api/sessions/{session_id}", response_model=Session)
@@ -1905,7 +1935,13 @@ class _FrontendFiles(StaticFiles):
     content hash in their names (Vite), so they can be cached for good."""
 
     async def get_response(self, path, scope):
-        response = await super().get_response(path, scope)
+        try:
+            response = await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            # /patient, /staff, /engine are screens of the one-page app.
+            if exc.status_code != 404 or path.startswith(("assets/", "api/")) or "." in path.rsplit("/", 1)[-1]:
+                raise
+            response = await super().get_response("index.html", scope)
         if path.startswith("assets/"):
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         else:

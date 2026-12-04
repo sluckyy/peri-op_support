@@ -111,6 +111,37 @@ def update_session(conn: psycopg.Connection, session: Session) -> None:
     )
 
 
+def list_session_overviews(conn: psycopg.Connection, limit: int = 50) -> list[dict]:
+    """Most recently active sessions first, with the counts a clinician
+    scans a list by: answers recorded, open alerts by priority, last
+    activity, and whether the patient is mid-interview."""
+    rows = conn.execute(
+        """
+        SELECT s.session_id, s.subject_ref, s.status, s.created_at,
+               (SELECT count(*) FROM assertion a WHERE a.session_id = s.session_id),
+               (SELECT count(*) FROM task t WHERE t.session_id = s.session_id
+                  AND t.status IN ('OPEN', 'ACKNOWLEDGED') AND t.priority = 'CRITICAL'),
+               (SELECT count(*) FROM task t WHERE t.session_id = s.session_id
+                  AND t.status IN ('OPEN', 'ACKNOWLEDGED') AND t.priority = 'URGENT'),
+               (SELECT max(t.occurred_at) FROM turn t WHERE t.session_id = s.session_id),
+               (SELECT count(*) FROM interview_action ia WHERE ia.session_id = s.session_id
+                  AND ia.status = 'DELIVERED' AND ia.action_type <> 'INTERRUPT_FOR_SAFETY')
+        FROM session s
+        ORDER BY GREATEST(s.created_at,
+                          COALESCE((SELECT max(t.occurred_at) FROM turn t WHERE t.session_id = s.session_id),
+                                   s.created_at)) DESC
+        LIMIT %s
+        """,
+        (limit,),
+    ).fetchall()
+    return [
+        {"session_id": r[0], "subject_ref": r[1], "status": r[2], "created_at": r[3],
+         "answers": r[4], "critical_alerts": r[5], "urgent_alerts": r[6],
+         "last_activity": r[7] or r[3], "questions_asked": r[8]}
+        for r in rows
+    ]
+
+
 def get_session(conn: psycopg.Connection, session_id: uuid.UUID) -> Session:
     row = conn.execute(
         """

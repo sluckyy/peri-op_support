@@ -116,6 +116,7 @@ async function signOut() {
 <template>
   <main>
     <header>
+      <p class="hint"><a href="/">← Home</a> · <a href="/patient">Patient screen</a> · <a href="/staff">Clinician dashboard</a></p>
       <h1>Perioperative Conversational AI — deterministic core demo</h1>
       <p class="hint">
         Demo UI over the Phase 1 deterministic core (models, reconciliation,

@@ -17,6 +17,7 @@ from periop_core.enums import (
     RepairStatus,
     RepairType,
     Salience,
+    SessionStatus,
     Speaker,
 )
 from periop_core.model_layer import (
@@ -427,3 +428,27 @@ class LoginResponse(BaseModel):
     token: str
     user: UserPublic
     expires_at: datetime
+
+
+class SessionOverview(BaseModel):
+    """One row of the clinician dashboard's session list (staff only)."""
+
+    session_id: uuid.UUID
+    subject_ref: str
+    status: SessionStatus
+    created_at: datetime
+    last_activity: datetime
+    answers: int
+    questions_asked: int
+    critical_alerts: int
+    urgent_alerts: int
+
+
+class TranscriptTurn(BaseModel):
+    """What was said, in order (staff only)."""
+
+    speaker: Speaker
+    content: str
+    modality: Modality
+    occurred_at: datetime
+    safety_message: bool = False
