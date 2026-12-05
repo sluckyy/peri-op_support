@@ -44,9 +44,10 @@ def db_conninfo():
     if "dbname=" not in test_conninfo:
         test_conninfo = f"{test_conninfo} dbname={TEST_DB_NAME}"
 
-    with psycopg.connect(test_conninfo, autocommit=True) as conn:
-        for migration_file in MIGRATION_FILES:
-            conn.execute(migration_file.read_text())
+    # The same tracked runner the app uses at startup (periop_core.migrations).
+    from periop_core.migrations import migrate
+
+    migrate(test_conninfo, MIGRATIONS_DIR)
 
     yield test_conninfo
 

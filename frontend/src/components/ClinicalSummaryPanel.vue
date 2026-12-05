@@ -1,7 +1,8 @@
 <script setup>
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
 import { api, formatApiError } from '../api.js'
 import TaskActions from './TaskActions.vue'
+import SummaryReport from './SummaryReport.vue'
 
 const props = defineProps({ sessionId: { type: String, required: true } })
 const emit = defineEmits(['changed'])
@@ -64,6 +65,46 @@ function sourceText(s) {
   return `Recorded: ${s.answer}${s.value ? ` (${s.value})` : ''}`
 }
 
+// Sign-off: the server checks the fingerprint, so only what's on screen
+// can be signed off -- anything newer means reloading and looking again.
+const note = ref('')
+const signing = ref(false)
+const signError = ref(null)
+async function signOff() {
+  signing.value = true
+  signError.value = null
+  try {
+    summary.value = await api.reviewSummary(props.sessionId, {
+      fingerprint: summary.value.fingerprint,
+      note: note.value.trim() || null,
+    })
+    note.value = ''
+    emit('changed')
+  } catch (e) {
+    signError.value = formatApiError(e)
+    if (e.status === 409) await load()
+  } finally {
+    signing.value = false
+  }
+}
+
+// "Print / save as PDF": the browser's own print dialog, showing only the
+// report layout (SummaryReport) -- see the print rules in style.css.
+const printing = ref(false)
+async function printReport() {
+  await load()
+  printing.value = true
+  await nextTick()
+  document.body.classList.add('printing-summary')
+  const done = () => {
+    document.body.classList.remove('printing-summary')
+    printing.value = false
+    window.removeEventListener('afterprint', done)
+  }
+  window.addEventListener('afterprint', done)
+  window.print()
+}
+
 defineExpose({ load })
 load()
 </script>
@@ -78,7 +119,15 @@ load()
     <p v-if="error" class="alert alert-error">{{ error }}</p>
 
     <template v-if="summary">
-      <p class="alert alert-block banner">
+      <p v-if="summary.review_status === 'CLINICIAN_REVIEWED'" class="alert alert-ok banner">
+        <strong>Reviewed by {{ summary.review.reviewed_by }}</strong> on {{ when(summary.review.reviewed_at) }}.
+        <span v-if="summary.review.note">Note: {{ summary.review.note }}</span>
+      </p>
+      <p v-else-if="summary.review_status === 'CHANGED_SINCE_REVIEW'" class="alert alert-block banner">
+        <strong>New information since {{ summary.review.reviewed_by }}'s review</strong>
+        ({{ when(summary.review.reviewed_at) }}). The changes have not been reviewed — please review again.
+      </p>
+      <p v-else class="alert alert-block banner">
         <strong>Not reviewed by a clinician.</strong> Gathered by an AI interviewer; findings are
         patient-reported unless marked otherwise. Generated {{ when(summary.generated_at) }} ·
         closure {{ summary.closure_outcome.replaceAll('_', ' ').toLowerCase() }}.
@@ -165,6 +214,22 @@ load()
         </ul>
       </details>
 
+      <h3>Clinician sign-off</h3>
+      <div class="signoff">
+        <p class="hint">
+          Signing off records that you have reviewed this summary as shown, under your name, in the audit
+          trail. It doesn't clear any alerts above — deal with those separately.
+        </p>
+        <textarea v-model="note" rows="2" maxlength="1000" placeholder="Optional note (e.g. plan, follow-up)"></textarea>
+        <div class="actions">
+          <button :disabled="signing" @click="signOff">
+            {{ summary.review_status === 'NOT_CLINICIAN_REVIEWED' ? 'Sign off this summary' : 'Sign off again' }}
+          </button>
+          <button class="secondary" @click="printReport">Print / save as PDF</button>
+        </div>
+        <p v-if="signError" class="alert alert-error">{{ signError }}</p>
+      </div>
+
       <h3>Handover note</h3>
       <button :disabled="drafting" @click="makeDraft">
         {{ drafting ? 'Drafting…' : 'Draft handover note with AI' }}
@@ -179,10 +244,28 @@ load()
         </p>
       </div>
     </template>
+    <Teleport to="body">
+      <div v-if="printing && summary" class="print-root"><SummaryReport :summary="summary" /></div>
+    </Teleport>
   </section>
 </template>
 
 <style scoped>
+.signoff textarea {
+  width: 100%;
+  font: inherit;
+  padding: 0.45rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  color: var(--text);
+}
+.signoff .actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.4rem;
+}
 .title-row {
   display: flex;
   justify-content: space-between;

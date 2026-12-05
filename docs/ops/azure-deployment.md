@@ -250,3 +250,47 @@ audio to the browser vendor — demo data only.
 
 The server returns the app for any of these paths, and old `/?session=`
 links redirect to `/patient`.
+
+## Automatic deploys (GitHub Actions)
+
+`.github/workflows/deploy.yml` builds and deploys the app whenever `main`
+passes its tests, then waits for `GET /api/health` to report healthy. It
+signs in to Azure with GitHub's short-lived OIDC token, so no password or
+key is stored in GitHub, and it can only touch the registry, the Container
+App and its environment. Until the setup below is done it skips itself.
+You can also run it by hand: GitHub → Actions → deploy → Run workflow.
+
+**Database migrations are now automatic too.** The app applies any new
+file in `db/migrations/` when it starts (`periop_core.migrations`, tracked
+in a `schema_migrations` table; everything up to `0009` is recognised as
+already applied by hand). The migrator job below is no longer needed.
+
+### One-off setup (Cloud Shell, Bash)
+
+```bash
+RG=periop-support-rg
+SUB=$(az account show --query id -o tsv)
+TENANT=$(az account show --query tenantId -o tsv)
+CLIENT=$(az ad app create --display-name periop-github-deploy --query appId -o tsv)
+az ad sp create --id "$CLIENT" --output none
+az ad app federated-credential create --id "$CLIENT" --parameters '{
+  "name": "github-main",
+  "issuer": "https://token.actions.githubusercontent.com",
+  "subject": "repo:sluckyy/peri-op_support:ref:refs/heads/main",
+  "audiences": ["api://AzureADTokenExchange"]}' --output none
+for SCOPE in \
+  "$(az acr show -n periopsupportacr --query id -o tsv)" \
+  "$(az containerapp show -g $RG -n periop-support-demo --query id -o tsv)" \
+  "$(az containerapp env show -g $RG -n periop-support-env --query id -o tsv)"; do
+  az role assignment create --assignee "$CLIENT" --role Contributor --scope "$SCOPE" --output none
+done
+echo "AZURE_CLIENT_ID=$CLIENT"; echo "AZURE_TENANT_ID=$TENANT"; echo "AZURE_SUBSCRIPTION_ID=$SUB"
+```
+
+Then in GitHub: the repo → **Settings → Secrets and variables → Actions →
+Variables** tab → **New repository variable**, three times, with the
+names and values printed by the last line. (These are identifiers, not
+secrets: on their own they grant nothing — only a workflow running on this
+repo's `main` branch can exchange its token for access.)
+
+The next merge to `main` deploys by itself.
