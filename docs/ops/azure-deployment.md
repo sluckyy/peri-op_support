@@ -267,22 +267,29 @@ already applied by hand). The migrator job below is no longer needed.
 
 ### One-off setup (Cloud Shell, Bash)
 
+The deploy identity is a **user-assigned managed identity** in the resource
+group, trusted for GitHub's tokens from this repo's `main` branch only.
+(An app registration also works, but creating one needs a Microsoft Graph
+token, which Cloud Shell often fails to get: "Timeout waiting for token
+from portal". Managed identities use only the normal Azure permissions.)
+
 ```bash
-RG=periop-support-rg
-SUB=$(az account show --query id -o tsv)
-TENANT=$(az account show --query tenantId -o tsv)
-CLIENT=$(az ad app create --display-name periop-github-deploy --query appId -o tsv)
-az ad sp create --id "$CLIENT" --output none
-az ad app federated-credential create --id "$CLIENT" --parameters '{
-  "name": "github-main",
-  "issuer": "https://token.actions.githubusercontent.com",
-  "subject": "repo:sluckyy/peri-op_support:ref:refs/heads/main",
-  "audiences": ["api://AzureADTokenExchange"]}' --output none
+RG=periop-support-rg; ID=periop-github-deploy
+SUB=$(az account show --query id -o tsv); TENANT=$(az account show --query tenantId -o tsv)
+az identity create -g $RG -n $ID --output none
+CLIENT=$(az identity show -g $RG -n $ID --query clientId -o tsv)
+PRINCIPAL=$(az identity show -g $RG -n $ID --query principalId -o tsv)
+az identity federated-credential create -g $RG --identity-name $ID --name github-main \
+  --issuer https://token.actions.githubusercontent.com \
+  --subject repo:sluckyy/peri-op_support:ref:refs/heads/main \
+  --audiences api://AzureADTokenExchange --output none
+sleep 30  # let the new identity replicate before granting it access
 for SCOPE in \
   "$(az acr show -n periopsupportacr --query id -o tsv)" \
   "$(az containerapp show -g $RG -n periop-support-demo --query id -o tsv)" \
   "$(az containerapp env show -g $RG -n periop-support-env --query id -o tsv)"; do
-  az role assignment create --assignee "$CLIENT" --role Contributor --scope "$SCOPE" --output none
+  az role assignment create --assignee-object-id "$PRINCIPAL" --assignee-principal-type ServicePrincipal \
+    --role Contributor --scope "$SCOPE" --output none
 done
 echo "AZURE_CLIENT_ID=$CLIENT"; echo "AZURE_TENANT_ID=$TENANT"; echo "AZURE_SUBSCRIPTION_ID=$SUB"
 ```
