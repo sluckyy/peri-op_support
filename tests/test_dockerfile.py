@@ -7,6 +7,7 @@ import pathlib
 from periop_core.dataset import DEFAULT_DATASET_CSV, REPO_ROOT
 from periop_core.equivalence import DEFAULT_EQUIVALENCE_MAP_CSV
 from periop_core.escalation import DEFAULT_ESCALATION_MAP_CSV
+from periop_core.migrations import migration_files
 from periop_core.skip_map import DEFAULT_SKIP_MAP_CSV
 from periop_core.source_authority import DEFAULT_MATRIX_CSV
 
@@ -16,6 +17,7 @@ RUNTIME_DATA_FILES = [
     DEFAULT_SKIP_MAP_CSV,
     DEFAULT_ESCALATION_MAP_CSV,
     DEFAULT_EQUIVALENCE_MAP_CSV,
+    *migration_files(),
 ]
 
 

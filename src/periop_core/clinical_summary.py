@@ -5,8 +5,11 @@ requirement states, tasks, repairs, closure preview). This is the spec's
 fallback for any LLM-drafted narrative (LLM-005 is draft-only).
 
 Guardrails it encodes:
-- SB-019: it never claims clinician review. `review_status` is always
-  NOT_CLINICIAN_REVIEWED -- there is no verification workflow yet.
+- SB-019: it never implies a clinician review that didn't happen.
+  `review_status` is NOT_CLINICIAN_REVIEWED until a named, signed-in
+  clinician signs off exactly what they were shown (the summary's
+  `fingerprint`); it is CLINICIAN_REVIEWED only while the summary is
+  unchanged since then, and CHANGED_SINCE_REVIEW once anything differs.
 - "No hidden critical issue": anything that blocks closure, every open
   conflict (both sides verbatim), an unsure answer on a safety-critical
   concept, and open repairs/tasks go in `attention`, ahead of findings.
@@ -45,6 +48,8 @@ from periop_core.models import (
 from periop_core.reconciliation import CRITICAL_CONCEPT_PREFIXES
 
 REVIEW_STATUS = "NOT_CLINICIAN_REVIEWED"
+REVIEWED = "CLINICIAN_REVIEWED"
+CHANGED_SINCE_REVIEW = "CHANGED_SINCE_REVIEW"
 
 _ANSWER_TEXT = {
     AssertionState.AFFIRMED: "Yes",
@@ -152,12 +157,23 @@ class SummaryCounts(BaseModel):
     not_applicable: int
 
 
+class SummaryReview(BaseModel):
+    """The latest clinician sign-off (from the audit trail)."""
+
+    reviewed_by: str
+    reviewed_at: datetime
+    note: str | None = None
+    fingerprint: str
+
+
 class ClinicalSummary(BaseModel):
     session_id: uuid.UUID
     subject_ref: str
     session_status: str
     generated_at: datetime
     review_status: str = REVIEW_STATUS
+    review: SummaryReview | None = None
+    fingerprint: str = ""  # of the clinical content -- what a reviewer signs off
     closure_outcome: str
     attention: list[AttentionItem]
     review_flags: list[AttentionItem] = []
@@ -376,3 +392,24 @@ def build_clinical_summary(
             not_applicable=len(not_applicable), **counts,
         ),
     )
+
+
+_NOT_CONTENT = {"generated_at", "review_status", "review", "fingerprint"}
+
+
+def fingerprint(summary: ClinicalSummary) -> str:
+    """A hash of everything clinical in the summary (not when it was
+    generated or its review state): any new answer, alert or change of
+    state gives a different fingerprint."""
+    import hashlib
+    import json
+
+    content = summary.model_dump(mode="json", exclude=_NOT_CONTENT)
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def with_review(summary: ClinicalSummary, review: SummaryReview | None) -> ClinicalSummary:
+    """Stamp the fingerprint and the review state onto a built summary."""
+    current = fingerprint(summary)
+    status = REVIEW_STATUS if review is None else (REVIEWED if review.fingerprint == current else CHANGED_SINCE_REVIEW)
+    return summary.model_copy(update={"fingerprint": current, "review": review, "review_status": status})

@@ -6,6 +6,7 @@ import pathlib
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 
 import psycopg
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
@@ -21,6 +22,7 @@ from periop_core import (
     equivalence,
     escalation,
     interview_plan,
+    migrations,
     model_layer_db,
     reconciliation,
     skip_map,
@@ -28,7 +30,7 @@ from periop_core import (
 from periop_core.attention import AttentionCandidate, AttentionFactors, select_working_set
 from periop_core.auth import User, hash_password, new_session, verify_password
 from periop_core.causal_reasoning import entropy, expected_clinical_discrimination
-from periop_core.clinical_summary import ClinicalSummary, build_clinical_summary
+from periop_core.clinical_summary import ClinicalSummary, SummaryReview, build_clinical_summary, with_review
 from periop_core.summary_llm import SummaryDraft, draft_summary
 from periop_core.dataset import default_concept_labels, default_requirements
 from periop_core.eligibility import EligibilityContext, evaluate_eligibility
@@ -123,6 +125,7 @@ from periop_api.schemas import (
     InterviewNextResponse,
     InterviewProgress,
     InterviewQuestion,
+    ReviewSummaryRequest,
     SessionOverview,
     TranscriptTurn,
     LoginRequest,
@@ -140,7 +143,24 @@ from periop_api.schemas import (
 
 log = logging.getLogger(__name__)
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Apply pending database migrations before serving (periop_core.
+    migrations). A failure is logged, not fatal: the app still serves, and
+    GET /api/health reports the pending migrations so a deploy can fail
+    loudly instead. PERIOP_AUTO_MIGRATE=0 turns this off."""
+    if os.environ.get("PERIOP_AUTO_MIGRATE", "1") != "0":
+        try:
+            applied = migrations.migrate(database_url())
+            if applied:
+                log.warning("applied database migrations: %s", ", ".join(applied))
+        except Exception:  # noqa: BLE001 -- startup must not crash on a DB hiccup
+            log.exception("could not apply database migrations at startup")
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="Perioperative Conversational AI -- demo API",
     description=(
         "Demo API over the Phase 1 deterministic core. See "
@@ -227,6 +247,19 @@ def logout_endpoint(
     # the token itself).
     token = authorization.removeprefix("Bearer ").strip()
     auth_db.delete_session(conn, token)
+
+
+@app.get("/api/health")
+def health_endpoint():
+    """For deploys and uptime checks: the database is reachable and has
+    no pending migrations (503 otherwise). No patient data."""
+    try:
+        state = migrations.status(database_url())
+    except psycopg.Error:
+        raise HTTPException(status_code=503, detail="database unreachable") from None
+    if state["pending"]:
+        raise HTTPException(status_code=503, detail={"pending_migrations": state["pending"]})
+    return {"status": "ok", "schema": state["latest_applied"]}
 
 
 @app.get("/api/concepts", response_model=list[ConceptOption])
@@ -970,7 +1003,7 @@ def get_summary_endpoint(
 
 def _clinical_summary(conn: psycopg.Connection, session_id: uuid.UUID) -> ClinicalSummary:
     summary = _recompute_and_summarise(conn, session_id)
-    return build_clinical_summary(
+    return with_review(build_clinical_summary(
         session=summary.session,
         facts=summary.working_facts,
         conflicts=summary.conflicts,
@@ -983,7 +1016,40 @@ def _clinical_summary(conn: psycopg.Connection, session_id: uuid.UUID) -> Clinic
         assertions=db.list_assertions(conn, session_id),
         requirements=default_requirements(),
         labels=default_concept_labels(),
-    )
+    ), _latest_review(conn, session_id))
+
+
+def _latest_review(conn: psycopg.Connection, session_id: uuid.UUID) -> SummaryReview | None:
+    reviews = [e for e in audit_db.get_lineage(conn, session_id) if e.event_type is AuditEventType.SUMMARY_REVIEWED]
+    if not reviews:
+        return None
+    last = reviews[-1]
+    return SummaryReview(reviewed_by=last.payload["reviewed_by"], reviewed_at=last.occurred_at,
+                         note=last.payload.get("note"), fingerprint=last.payload["fingerprint"])
+
+
+@app.post("/api/sessions/{session_id}/clinical-summary/review", response_model=ClinicalSummary)
+def review_clinical_summary_endpoint(
+    session_id: uuid.UUID,
+    body: ReviewSummaryRequest,
+    conn: psycopg.Connection = Depends(get_conn),
+    current_user: User = Depends(require_auth),
+):
+    """Clinician sign-off of the summary exactly as they saw it: `body.
+    fingerprint` must match the current summary, so nothing that arrived
+    after they loaded it is signed off unseen (409 -- refresh and review
+    again). Recorded in the audit trail under their name."""
+    _get_session_or_404(conn, session_id)
+    current = _clinical_summary(conn, session_id)
+    if body.fingerprint != current.fingerprint:
+        raise HTTPException(status_code=409, detail="The summary has changed since you loaded it. "
+                                                    "Please look at the latest version and sign off again.")
+    audit_db.append_event(conn, AuditEvent(
+        session_id=session_id, event_type=AuditEventType.SUMMARY_REVIEWED, entity_type="clinical_summary",
+        payload={"reviewed_by": current_user.username, "note": (body.note or "").strip() or None,
+                 "fingerprint": current.fingerprint, "counts": current.counts.model_dump()},
+    ))
+    return _clinical_summary(conn, session_id)
 
 
 @app.get("/api/sessions/{session_id}/clinical-summary", response_model=ClinicalSummary)

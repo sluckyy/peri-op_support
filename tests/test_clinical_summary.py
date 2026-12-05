@@ -162,3 +162,37 @@ def test_findings_say_where_an_unverified_answer_came_from(client):
     assert findings["OSA-009"]["verification"] == "from the record, unverified"
     assert findings["CARD-001"]["verification"] == "patient-reported, unverified"
     assert findings["OSA-007"]["verification"].endswith("filled in from an earlier answer to the same question")
+
+
+def test_a_clinician_signs_off_exactly_what_they_saw(client):
+    sid = _session(client)
+    _say(client, sid, "ALL-003", "AFFIRMED", "throat swelling", words="my throat swelled up")
+    _say(client, sid, "ALL-003", "NEGATED", "NKDA", source="EMR", speaker="SYSTEM")  # a conflict
+    staff = _staff(client)
+    seen = client.get(f"/api/sessions/{sid}/clinical-summary", headers=staff).json()
+    assert seen["review_status"] == "NOT_CLINICIAN_REVIEWED" and seen["review"] is None
+    again = client.get(f"/api/sessions/{sid}/clinical-summary", headers=staff).json()
+    assert again["fingerprint"] == seen["fingerprint"]  # stable between loads
+
+    assert client.post(f"/api/sessions/{sid}/clinical-summary/review",
+                       json={"fingerprint": seen["fingerprint"]}).status_code == 401
+    resp = client.post(f"/api/sessions/{sid}/clinical-summary/review", headers=staff,
+                       json={"fingerprint": seen["fingerprint"], "note": "Allergy conflict to clarify at clinic."})
+    assert resp.status_code == 200, resp.text
+    reviewed = resp.json()
+    assert reviewed["review_status"] == "CLINICIAN_REVIEWED"
+    assert reviewed["review"]["note"] == "Allergy conflict to clarify at clinic."
+    assert reviewed["review"]["reviewed_by"].startswith("staff-")
+    events = client.get(f"/api/sessions/{sid}/audit", headers=staff).json()
+    assert events[-1]["event_type"] == "SUMMARY_REVIEWED"
+
+    # Anything new after sign-off is flagged, and can't be signed off unseen.
+    _say(client, sid, "CARD-001", "AFFIRMED", words="yes")
+    later = client.get(f"/api/sessions/{sid}/clinical-summary", headers=staff).json()
+    assert later["review_status"] == "CHANGED_SINCE_REVIEW"
+    stale = client.post(f"/api/sessions/{sid}/clinical-summary/review", headers=staff,
+                        json={"fingerprint": seen["fingerprint"]})
+    assert stale.status_code == 409
+    fresh = client.post(f"/api/sessions/{sid}/clinical-summary/review", headers=staff,
+                        json={"fingerprint": later["fingerprint"]}).json()
+    assert fresh["review_status"] == "CLINICIAN_REVIEWED"

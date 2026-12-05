@@ -442,6 +442,7 @@ class SessionOverview(BaseModel):
     questions_asked: int
     critical_alerts: int
     urgent_alerts: int
+    last_signed_off: datetime | None = None  # latest clinician sign-off of the summary
 
 
 class TranscriptTurn(BaseModel):
@@ -452,3 +453,10 @@ class TranscriptTurn(BaseModel):
     modality: Modality
     occurred_at: datetime
     safety_message: bool = False
+
+
+class ReviewSummaryRequest(BaseModel):
+    """Sign off the summary you were shown (its `fingerprint`)."""
+
+    fingerprint: str = Field(min_length=1, max_length=64)
+    note: str | None = Field(default=None, max_length=1000)

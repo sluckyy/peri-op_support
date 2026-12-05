@@ -85,6 +85,9 @@ export const api = {
 
   getClinicalSummary: (sessionId) => request(`/sessions/${sessionId}/clinical-summary`),
 
+  reviewSummary: (sessionId, payload) =>
+    request(`/sessions/${sessionId}/clinical-summary/review`, { method: 'POST', body: JSON.stringify(payload) }),
+
   draftClinicalSummary: (sessionId) =>
     request(`/sessions/${sessionId}/clinical-summary/draft`, { method: 'POST' }),
 

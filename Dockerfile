@@ -20,6 +20,8 @@ COPY docs/exports/source_authority_matrix.csv docs/exports/source_authority_matr
 # Clinician-approved skip map and escalation map, read on every state
 # rebuild -- missing these makes every answer fail (tests/test_dockerfile.py).
 COPY docs/clinical/ docs/clinical/
+# Applied by the app at startup (periop_core.migrations).
+COPY db/migrations/ db/migrations/
 # Editable install: periop_core.dataset/.source_authority resolve their
 # CSV paths relative to the package source tree (REPO_ROOT = three parents
 # up from src/periop_core/*.py) -- a non-editable install would copy the

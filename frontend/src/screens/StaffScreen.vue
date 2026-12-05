@@ -183,6 +183,7 @@ onBeforeUnmount(() => clearInterval(timer))
             <span class="badges">
               <span v-if="s.critical_alerts" class="badge critical">{{ s.critical_alerts }} critical</span>
               <span v-if="s.urgent_alerts" class="badge urgent">{{ s.urgent_alerts }} urgent</span>
+              <span v-if="s.last_signed_off" class="badge signed">signed off</span>
             </span>
             <span class="meta">
               {{ s.status === 'INITIALISE' ? 'invited, not started' : s.status.toLowerCase() }}
@@ -211,6 +212,7 @@ onBeforeUnmount(() => clearInterval(timer))
         <ClinicalSummaryPanel
           v-if="selected.status !== 'INITIALISE'"
           ref="clinical"
+          @changed="refreshList"
           :key="`c-${selected.session_id}`"
           :session-id="selected.session_id"
         />
@@ -325,6 +327,10 @@ label.check {
 .badge.critical {
   background: var(--error-bg);
   color: var(--error-fg);
+}
+.badge.signed {
+  background: var(--ok-bg, #dcfce7);
+  color: var(--ok-fg, #166534);
 }
 .badge.urgent {
   background: #fef3c7;
