@@ -12,6 +12,13 @@ const emit = defineEmits(['answered', 'unavailable'])
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition
 const canListen = Boolean(Recognition)
 const canSpeak = 'speechSynthesis' in window
+// iPhone/iPad (every browser there is Safari underneath): the microphone
+// and speech only start from a tap, never automatically, and only Safari
+// itself can listen -- not Chrome on iPhone or in-app browsers (WhatsApp,
+// Messages, email...).
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+const isOtherIOSBrowser = /CriOS|FxiOS|EdgiOS/.test(navigator.userAgent) // Chrome, Firefox, Edge on iPhone
 
 // idle | thinking | speaking | listening | done | unavailable
 const status = ref('idle')
@@ -31,12 +38,16 @@ const GO_BACK = /^(please )?(go back|change (my )?(last |previous )?answer|i wan
 const canGoBack = computed(() => Boolean(current.value) && messages.value.some((m) => m.from === 'patient'))
 
 let recognition = null
+// Listening has to be started by a tap (iPhone always; elsewhere after the
+// browser refused an automatic start): show "Tap 🎤 to answer" instead.
+const tapToTalk = ref(isIOS)
 
 const statusText = computed(() => ({
   thinking: 'Thinking…',
   paused: 'Paused — please read the safety message above.',
   speaking: 'Speaking…',
   listening: 'Listening… go ahead and answer',
+  idle: current.value && voiceOn.value && canListen && tapToTalk.value ? 'Tap 🎤 Speak to answer' : '',
   done: 'Interview finished.',
   unavailable: 'AI interviewer unavailable — use the manual form below.',
 }[status.value] ?? ''))
@@ -100,8 +111,15 @@ function speak(text) {
     const voice = pickVoice()
     if (voice) utterance.voice = voice
     utterance.rate = 1
-    utterance.onend = resolve
-    utterance.onerror = resolve
+    // Some phones never report the end of speech they refused to play:
+    // don't wait longer than the words could take.
+    const fallback = setTimeout(resolve, 4000 + text.split(/\s+/).length * 600)
+    const done = () => {
+      clearTimeout(fallback)
+      resolve()
+    }
+    utterance.onend = done
+    utterance.onerror = done
     status.value = 'speaking'
     window.speechSynthesis.speak(utterance)
   })
@@ -116,13 +134,29 @@ function stopListening() {
   caption.value = ''
 }
 
-function listen() {
+const MIC_HELP = {
+  'not-allowed': isIOS
+    ? 'The microphone is blocked for this site. In Safari tap aA → Website Settings → Microphone → Allow (or Settings → Apps → Safari → Microphone), then tap 🎤 again.'
+    : 'The microphone is blocked for this site. Tap the lock icon next to the address → Permissions → Microphone → Allow, then tap 🎤 again.',
+  'service-not-allowed': isIOS
+    ? "Your iPhone's speech recognition is off. Turn on Settings → General → Keyboard → Enable Dictation (and Siri), then tap 🎤 again."
+    : "This browser's speech recognition is turned off. Check its microphone and speech settings, then tap 🎤 again.",
+  'audio-capture': 'No microphone was found. Check that one is connected and not in use by another app.',
+  network: 'Speech recognition needs an internet connection. Check your connection and tap 🎤 again.',
+}
+
+function listen({ tapped = false } = {}) {
   if (!canListen || !voiceOn.value || !current.value) {
     status.value = 'idle'
     return
   }
+  if (tapToTalk.value && !tapped) {
+    status.value = 'idle' // waits for a tap on 🎤
+    return
+  }
   stopListening()
   let finalText = ''
+  let interimText = ''
   let confidence = null
   recognition = new Recognition()
   recognition.lang = 'en-AU'
@@ -140,18 +174,23 @@ function listen() {
         interim += result[0].transcript
       }
     }
+    interimText = interim
     caption.value = (finalText + ' ' + interim).trim()
   }
   recognition.onerror = (event) => {
-    if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-      voiceOn.value = false
-      error.value = 'Microphone access was blocked, so voice is off. You can type your answers instead.'
+    if (event.error === 'no-speech' || event.error === 'aborted') return
+    if (!tapped && (event.error === 'not-allowed' || event.error === 'service-not-allowed')) {
+      // The browser wouldn't start the microphone by itself: ask for a tap.
+      tapToTalk.value = true
+      return
     }
+    error.value = MIC_HELP[event.error] ?? `Voice input stopped (${event.error}). Tap 🎤 to try again, or type your answer.`
   }
   recognition.onend = () => {
     recognition = null
     caption.value = ''
-    const text = finalText.trim()
+    // Safari often never marks a result as final: use what it heard.
+    const text = (finalText || interimText).trim()
     if (text) {
       submit(text, 'VOICE', confidence)
     } else if (status.value === 'listening') {
@@ -159,7 +198,13 @@ function listen() {
     }
   }
   status.value = 'listening'
-  recognition.start()
+  try {
+    recognition.start()
+  } catch (e) {
+    recognition = null
+    tapToTalk.value = true
+    status.value = 'idle'
+  }
 }
 
 let presented = 0
@@ -189,7 +234,21 @@ function handleError(e) {
   }
 }
 
+// iPhone only lets a page speak once it has spoken inside a tap: say
+// nothing, right now, while we still have the tap.
+function unlockSpeech() {
+  if (!canSpeak || !voiceOn.value) return
+  try {
+    const u = new SpeechSynthesisUtterance(' ')
+    u.volume = 0
+    window.speechSynthesis.speak(u)
+  } catch (e) {
+    // not supported -- nothing to unlock
+  }
+}
+
 async function start() {
+  unlockSpeech()
   error.value = null
   started.value = true
   status.value = 'thinking'
@@ -314,8 +373,9 @@ function micClick() {
     return
   }
   if (canSpeak) window.speechSynthesis.cancel()
+  error.value = null
   voiceOn.value = true
-  listen()
+  listen({ tapped: true })
 }
 
 onBeforeUnmount(() => {
@@ -335,9 +395,20 @@ onBeforeUnmount(() => {
         Speech recognition is done by your browser (in Chrome, audio is sent to Google).
       </span>
     </p>
-    <p v-if="!canListen" class="hint">
-      This browser can't do speech recognition, so please type your answers
-      (Chrome or Edge support speaking).
+    <p v-if="!canListen && isIOS" class="alert alert-block">
+      <strong>To answer by voice on iPhone, open this page in Safari.</strong>
+      <template v-if="isOtherIOSBrowser">
+        Other browsers on iPhone can't listen — copy this page's link and paste it into Safari.
+      </template>
+      <template v-else>
+        If you opened the link from WhatsApp, Messages or email, tap the ⋯ or compass button and choose
+        “Open in Safari”.
+      </template>
+      Or type your answers — you can also tap the 🎤 on your keyboard to dictate them.
+    </p>
+    <p v-else-if="!canListen" class="hint">
+      This browser can't listen, so please type your answers — or use the microphone on your
+      keyboard to dictate. Voice answers work in Chrome or Edge, and in Safari on iPhone.
     </p>
 
     <div v-if="!started" class="controls">
@@ -376,7 +447,7 @@ onBeforeUnmount(() => {
         <button
           v-if="canListen"
           class="mic"
-          :class="{ live: status === 'listening' }"
+          :class="{ live: status === 'listening', nudge: tapToTalk && status === 'idle' }"
           :disabled="status === 'thinking'"
           :aria-label="status === 'listening' ? 'Stop listening' : 'Speak your answer'"
           @click="micClick"
@@ -525,6 +596,18 @@ onBeforeUnmount(() => {
 .answer-row input {
   flex: 1;
   min-width: 0;
+}
+.mic.nudge {
+  box-shadow: 0 0 0 0 var(--accent);
+  animation: nudge 1.6s ease-out infinite;
+}
+@keyframes nudge {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 12px transparent;
+  }
 }
 .mic.live {
   background: #c62828;
