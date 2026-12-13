@@ -283,6 +283,14 @@ az identity federated-credential create -g $RG --identity-name $ID --name github
   --issuer https://token.actions.githubusercontent.com \
   --subject repo:sluckyy/peri-op_support:ref:refs/heads/main \
   --audiences api://AzureADTokenExchange --output none
+# This repo's tokens use GitHub's ID-based subject format (owner and repo
+# IDs included); trust that exact subject too, or login fails with
+# AADSTS700213 "No matching federated identity record". The failing
+# deploy log prints the subject GitHub actually sent.
+az identity federated-credential create -g $RG --identity-name $ID --name github-main-ids \
+  --issuer https://token.actions.githubusercontent.com \
+  --subject "repo:sluckyy@32853352/peri-op_support@1389273178:ref:refs/heads/main" \
+  --audiences api://AzureADTokenExchange --output none
 sleep 30  # let the new identity replicate before granting it access
 for SCOPE in \
   "$(az acr show -n periopsupportacr --query id -o tsv)" \
