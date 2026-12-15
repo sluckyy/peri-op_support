@@ -139,7 +139,7 @@ const MIC_HELP = {
     ? 'The microphone is blocked for this site. In Safari tap aA → Website Settings → Microphone → Allow (or Settings → Apps → Safari → Microphone), then tap 🎤 again.'
     : 'The microphone is blocked for this site. Tap the lock icon next to the address → Permissions → Microphone → Allow, then tap 🎤 again.',
   'service-not-allowed': isIOS
-    ? "Your iPhone's speech recognition is off. Turn on Settings → General → Keyboard → Enable Dictation (and Siri), then tap 🎤 again."
+    ? "Safari couldn't use your iPhone's speech recognition. It needs Siri switched on (Settings → Siri, or Apple Intelligence & Siri), not only Dictation, and Siri & Dictation allowed in Screen Time. Meanwhile, type your answer or tap the 🎤 on your keyboard to dictate it."
     : "This browser's speech recognition is turned off. Check its microphone and speech settings, then tap 🎤 again.",
   'audio-capture': 'No microphone was found. Check that one is connected and not in use by another app.',
   network: 'Speech recognition needs an internet connection. Check your connection and tap 🎤 again.',
@@ -185,6 +185,14 @@ function listen({ tapped = false } = {}) {
       return
     }
     error.value = MIC_HELP[event.error] ?? `Voice input stopped (${event.error}). Tap 🎤 to try again, or type your answer.`
+    // Safari doesn't always follow an error with "end": don't stay on "Listening…".
+    if (recognition) {
+      recognition.onend = null
+      try { recognition.abort() } catch (e) { /* already stopped */ }
+      recognition = null
+    }
+    caption.value = ''
+    status.value = 'idle'
   }
   recognition.onend = () => {
     recognition = null
@@ -394,6 +402,10 @@ onBeforeUnmount(() => {
       <span v-if="canListen">
         Speech recognition is done by your browser (in Chrome, audio is sent to Google).
       </span>
+    </p>
+    <p v-if="isIOS && canSpeak && voiceOn" class="hint">
+      Can't hear the questions? On iPhone, Safari's voice is muted in Silent mode even with the volume
+      up — turn Silent mode off (side switch, Action button or the bell in Control Centre).
     </p>
     <p v-if="!canListen && isIOS" class="alert alert-block">
       <strong>To answer by voice on iPhone, open this page in Safari.</strong>
